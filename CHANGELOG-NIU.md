@@ -14,12 +14,17 @@
 | 1.5.2 | 33 | 自动刷新 0.2–300 秒；≤1 秒不暂停；1.5 秒起自适应停顿；自动刷新不重置源解码 |
 | 1.5.3 | 34 | 大变化后自动刷新开关（40×30 采样、8% 阈值、0.3 秒稳定、0.8 秒限频） |
 | 1.5.31 | 35 | 推荐默认值：800×480 / 60 FPS / 极清 / 6 Mbps / 源 60 / 逐片 1 ms / 自动刷新 3 秒 / 大变化刷新开 / 顶部 48 px |
+| 1.5.4 | 36 | 自适应逐片间隔、GOP 1/2/3/5 秒（默认 2）、单帧 >32 KB 告警 |
+| 1.5.41 | 37 | 主动延迟 0.1–2.0 秒；后台 location + 始终使用位置信息开关 |
+| 1.5.42 | 38 | 静止黑场/暗场 5–30 秒；默认始终定位并弹窗；日志导出到自选文件夹；当前 Wi-Fi 选择 + Keychain 恢复 |
+| 1.5.43 | 39 | 静止动态层：呼吸光影/水波光影（默认呼吸）、白圈开关；首次 viewDidAppear 定位弹窗 |
+| 1.5.44 | 40 | BMS 悬浮窗合成进编码流；心跳超时/发送停滞/TCP 积压自动重连；U3 Pro 568×320；首次启动使用前必读 |
 
-## 1.5.31 Release
+## 1.5.44 Release
 
-```text
-Release/CarWithin-1.5.31-niu-unsigned-sanitized.ipa
-SHA-256: cd8bc5d8ccae077a3e8dceeb6d4192ea4ba02de0ee7f556be07e2969068346f7
-```
+- GitHub Release 附件（完整、含 xmz 公开 MFi 身份）：`CarWithin-1.5.44-niu-unsigned.ipa`
+  - SHA-256 `d5952aa0e1ec835d7acb69a2a56151be9bfc9932f2db08a7b3c574608a6c9345`
+- 仓库 sanitized 包：`Release/CarWithin-1.5.44-niu-unsigned-sanitized.ipa`
+  - SHA-256 `09a1b4c6605b3a7c2387473d1359f39cc3dd2412027c01714d9c5d2fbbb25309`
 
-未签名，且已移除 MFi 身份文件；使用前需自行注入并重签，见 `Release/README.md`。
+未签名；详见 `Release/README.md` 与 `Release/RELEASE_NOTES-1.5.44.md`。

@@ -134,6 +134,7 @@ final class NativeReceiver {
             self.ninebot.setBMSOverlay(image, configuration: configuration)
             self.zeeho.setBMSOverlay(image, configuration: configuration)
             self.zeeho62.setBMSOverlay(image, configuration: configuration)
+            self.niu.setBMSOverlay(image, configuration: configuration)
         }
     }
 

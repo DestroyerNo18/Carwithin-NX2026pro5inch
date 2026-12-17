@@ -34,10 +34,71 @@ enum LocalDiagnosticLog {
     }
     static func export(_ completion: @escaping (URL?) -> Void) {
         queue.async {
-            let content = ["previous.log", "current.log"].compactMap { try? Data(contentsOf: directory.appendingPathComponent($0)) }.reduce(Data(), +)
+            let content = combined()
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("CarWithin-diagnostics.txt")
             do { try content.write(to: url, options: .atomic); DispatchQueue.main.async { completion(url) } }
             catch { DispatchQueue.main.async { completion(nil) } }
         }
+    }
+
+    /// 导出到用户通过 Files 选择的文件夹；失败返回 nil。
+    static func exportToChosenFolder(_ completion: @escaping (URL?) -> Void) {
+        queue.async {
+            guard let folder = LogExportDestination.resolve() else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let accessing = folder.startAccessingSecurityScopedResource()
+            defer { if accessing { folder.stopAccessingSecurityScopedResource() } }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let url = folder.appendingPathComponent("CarWithin-diagnostics-\(formatter.string(from: Date())).txt")
+            do {
+                try combined().write(to: url, options: .atomic)
+                DispatchQueue.main.async { completion(url) }
+            } catch {
+                DispatchQueue.main.async { completion(nil) }
+            }
+        }
+    }
+
+    private static func combined() -> Data {
+        ["previous.log", "current.log"]
+            .compactMap { try? Data(contentsOf: directory.appendingPathComponent($0)) }
+            .reduce(Data(), +)
+    }
+}
+
+/// 用户通过 Files 选择的默认日志导出文件夹（安全作用域书签）。
+enum LogExportDestination {
+    private static let bookmarkKey = "diagnosticLogExportFolderBookmark"
+
+    static var folderName: String? {
+        resolve()?.lastPathComponent
+    }
+
+    static func set(_ url: URL) throws {
+        let data = try url.bookmarkData(options: .minimalBookmark,
+                                        includingResourceValuesForKeys: nil,
+                                        relativeTo: nil)
+        UserDefaults.standard.set(data, forKey: bookmarkKey)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: bookmarkKey)
+    }
+
+    static func resolve() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [],
+                                 relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+        if stale, let refreshed = try? url.bookmarkData(options: .minimalBookmark,
+                                                        includingResourceValuesForKeys: nil,
+                                                        relativeTo: nil) {
+            UserDefaults.standard.set(refreshed, forKey: bookmarkKey)
+        }
+        return url
     }
 }

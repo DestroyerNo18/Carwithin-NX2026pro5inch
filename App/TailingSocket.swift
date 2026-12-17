@@ -129,6 +129,17 @@ final class TailingSocket: @unchecked Sendable {
         return data
     }
 
+    /// 当前内核发送队列中尚未被对端确认的字节数。用于判断 Wi-Fi 链路是否积压。
+    func pendingOutputBytes() throws -> Int {
+        let fd = try duplicate()
+        defer { release(fd) }
+        var value: Int32 = 0
+        var size = socklen_t(MemoryLayout<Int32>.size)
+        let result = getsockopt(fd, SOL_SOCKET, SO_NWRITE, &value, &size)
+        guard result == 0 else { throw TailingError.system(CWL("读取 TCP 发送队列"), errno) }
+        return Int(value)
+    }
+
     func write(_ data: Data, timeout: TimeInterval = 5) throws {
         writer.lock()
         defer { writer.unlock() }

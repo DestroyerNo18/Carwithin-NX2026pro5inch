@@ -1,46 +1,46 @@
-# Release · 1.5.31
+# Release · 1.5.44
 
-## 文件
+## 两个包
+
+### 1. GitHub Release 附件（推荐直接安装）
 
 ```text
-CarWithin-1.5.31-niu-unsigned-sanitized.ipa
-SHA-256: cd8bc5d8ccae077a3e8dceeb6d4192ea4ba02de0ee7f556be07e2969068346f7
+CarWithin-1.5.44-niu-unsigned.ipa
+SHA-256: d5952aa0e1ec835d7acb69a2a56151be9bfc9932f2db08a7b3c574608a6c9345
 ```
 
-- 版本：1.5.31（35）
+- 版本：1.5.44（40）
 - Bundle ID：`com.hanlinzhou.SameDeviceCarPlayPoC`
-- 最低 iOS：16.0
 - **未签名**
-- **已移除 MFi 身份三件套**（`certificate.p7b` / `leaf.cer` / `private.x963`）
+- **已内置 MFi 身份三件套**（`certificate.p7b` / `leaf.cer` / `private.x963`，来自 xmz 公开 CarWithin 1.1.1 发布包）
+- 可直接用 Sideloadly 或自己的签名服务重签安装，不需要再手动注入身份
 
-## 为什么移除 MFi 身份
+### 2. 仓库内 sanitized 包
 
-MFi 身份包含私钥/证书，属于敏感材料，不应随公开仓库分发。没有它，App 可以安装和启动，但 CarPlay 接收端无法完成身份认证。
+```text
+Release/CarWithin-1.5.44-niu-unsigned-sanitized.ipa
+SHA-256: 09a1b4c6605b3a7c2387473d1359f39cc3dd2412027c01714d9c5d2fbbb25309
+```
 
-## 如何使用
+- 已移除 MFi 身份，不能直接完成 CarPlay 认证
+- 适合自行从合法 CarWithin 发布包注入身份后重签
 
-### 方式 A：从源码构建（推荐）
+## 身份文件说明
 
-1. 从你合法持有的 CarWithin 发布包中提取：
-   - `certificate.p7b`
-   - `leaf.cer`
-   - `private.x963`
-2. 放到仓库的 `App/BundledIdentity/`；
-3. 运行 `python3 Tools/generate_project.py`；
-4. 按根目录 README 构建、打包、重签。
+源码仓库不收录 MFi 身份私钥（`App/BundledIdentity/` 仅保留 `.gitkeep`）。GitHub Release 的完整 IPA 按维护者要求内置 xmz 公开 CarWithin 1.1.1 发布包中已有的 MFi 身份三件套，方便车友直接重签；如权利人要求可移除该附件。
 
-### 方式 B：注入现有 IPA
+如需自行注入：
 
-1. 解压 `CarWithin-1.5.31-niu-unsigned-sanitized.ipa`；
-2. 把三件套复制到 `Payload/TDSCarKit.app/` 根目录；
+1. 解压 sanitized IPA；
+2. 把 `certificate.p7b`、`leaf.cer`、`private.x963` 放到 `Payload/TDSCarKit.app/`；
 3. 重新压缩为 IPA；
-4. 用 Sideloadly / 开发者证书重签并安装。
+4. 用 Sideloadly / 自己的证书重签安装。
 
-> 身份文件请勿提交到 Git，也不要发给他人。
+或把三件套放进源码 `App/BundledIdentity/`，重新运行 `python3 Tools/generate_project.py` 构建。
 
 ## 签名提示
 
-- 免费 Apple ID：7 天有效、最多 3 个 App；
-- 付费开发者账号：1 年、无 3 个限制；
-- 企业证书必须包含本机 UDID，否则会安装失败；
-- 换证书覆盖安装失败时，先卸载旧版。
+- 免费 Apple ID（Sideloadly）：7 天有效、最多 3 个 App；
+- 付费 Apple 开发者账号：1 年、无 3 个 App 限制；
+- 企业证书必须包含本机 UDID，否则会出现「本机 UDID 未包含在证书」并安装失败；
+- 换证书覆盖安装失败时，先卸载旧版（设置会重置；Wi-Fi 预设/密码可从 Keychain 恢复，视签名权限）。

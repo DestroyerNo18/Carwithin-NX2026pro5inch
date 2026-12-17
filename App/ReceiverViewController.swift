@@ -80,7 +80,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let driveControl = ChoiceMenu(items: [CWL("左舵"), CWL("右舵")])
     private let networkSummary = UILabel()
     private let locationManager = CLLocationManager()
+    private let locationKeepAliveSwitch = UISwitch()
+    private let autoWiFiSwitch = UISwitch()
     private var awaitingNetworkPermission = false
+    private var awaitingAlwaysLocation = false
+    private var locationKeepAliveRunning = false
+    private var locationPromptShown = false
     private var activeWiFiForm: UUID?
     private var fetchingNetwork = false
     private var canDetectWiFiName: Bool { (Bundle.main.object(forInfoDictionaryKey: "TDSWiFiNameDetection") as? String) == "YES" }
@@ -335,6 +340,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let niuCardStatus = UILabel()
     private let niuAddressField = UITextField()
     private let niuMotionRefreshSwitch = UISwitch()
+    private let niuAdaptivePacingSwitch = UISwitch()
+    private let niuActiveDelaySwitch = UISwitch()
+    private let niuWeakReconnectSwitch = UISwitch()
+    private let niuStaticGlowSwitch = UISwitch()
+    private var firstLaunchNoticeShowing = false
     private let niuStatus = StatusLabel()
     private func updateNiuStatus(_ message: String) {
         niuStatus.text = message; niuCardStatus.text = message
@@ -549,6 +559,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let vehiclePresetCheckDatesKey = "vehiclePresetCheckDates"
     private var vehiclePresets: [VehiclePresetStore.Entry] = []
     private var vehiclePresetPicker: UIDocumentPickerViewController?
+    private var logFolderPicker: UIDocumentPickerViewController?
     private var importedVehicle: VehiclePreset? {
         let index = headUnitOutput.selectedSegmentIndex - HeadUnitOutput.menuOrder.count
         return vehiclePresets.indices.contains(index) ? vehiclePresets[index].preset : nil
@@ -786,6 +797,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        if !presentFirstLaunchNoticeIfNeeded() {
+            promptForLocationKeepAliveIfNeeded()
+            if locationKeepAliveSwitch.isOn, locationManager.authorizationStatus == .authorizedAlways {
+                startLocationKeepAlive()
+            }
+        }
         if !running { modeChanged() }
         runPendingProjectionCommand()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -847,6 +864,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let legacyDefaults: Set<String> = ["TDS Car Kit", "CarPlays"]
         nameField.text = savedName.map { legacyDefaults.contains($0) ? "CarWithin" : $0 } ?? "CarWithin"
         ipField.text = ReceiverConfiguration.localIPv4Addresses().first
+        WiFiPresetStore.restoreFromKeychain()
         let selectedPreset = WiFiPresetStore.selected()
         ssidField.text = selectedPreset?.ssid ?? UserDefaults.standard.string(forKey: "wifiSSID")
         ssidField.addTarget(self, action: #selector(networkNameChanged), for: .editingChanged)
@@ -1637,6 +1655,112 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if !keepAliveSwitch.isOn { keepAlive.stop() }
         else if running, UIApplication.shared.applicationState == .active { keepAlive.start() }
     }
+
+    @objc private func locationKeepAliveChanged() {
+        UserDefaults.standard.set(locationKeepAliveSwitch.isOn, forKey: "backgroundLocationKeepAlive")
+        if locationKeepAliveSwitch.isOn {
+            promptForLocationKeepAliveIfNeeded(force: true)
+            startLocationKeepAlive()
+        } else {
+            stopLocationKeepAlive()
+        }
+    }
+
+    /// 首次启动必读：兼容车型、始终定位、白圈刷新解释。
+    @discardableResult
+    private func presentFirstLaunchNoticeIfNeeded() -> Bool {
+        let key = "firstLaunchNotice.v1_5_44"
+        guard !UserDefaults.standard.bool(forKey: key) else { return false }
+        if firstLaunchNoticeShowing { return true }
+        guard presentedViewController == nil else { return true }
+        firstLaunchNoticeShowing = true
+        let alert = UIAlertController(
+            title: CWL("使用前必读"),
+            message: CWL("1. 本版本默认参数经几十名车友长时间压力测试：NX / NXT 5 寸稳定，几乎不卡屏、花屏、断链；U3 Pro 4.3 寸请在「输出设置 → 分辨率」选择「568×320（4.3 寸 U3 Pro）」试试。\n\n2. 为保证锁屏/切后台不断链，必须开启「始终使用位置信息」，并到 系统设置 → 隐私与安全性 → 定位服务 → CarWithin 确认选择「始终」。\n\n3. 屏幕上的白圈 / 呼吸光影是静止刷新机制，用于消除花屏，可在输出设置关闭白圈或关闭静止黑场间隔；关闭后不保证消除花屏。\n\n4. 骑行中请勿操作手机，注意安全。"),
+            preferredStyle: .alert
+        )
+        let finish: (Bool) -> Void = { [weak self] openSettings in
+            guard let self else { return }
+            self.firstLaunchNoticeShowing = false
+            UserDefaults.standard.set(true, forKey: key)
+            if openSettings, let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            } else {
+                self.promptForLocationKeepAliveIfNeeded()
+                if self.locationKeepAliveSwitch.isOn, self.locationManager.authorizationStatus == .authorizedAlways {
+                    self.startLocationKeepAlive()
+                }
+            }
+        }
+        alert.addAction(UIAlertAction(title: CWL("去检查定位设置"), style: .default) { _ in finish(true) })
+        alert.addAction(UIAlertAction(title: CWL("知道了"), style: .cancel) { _ in finish(false) })
+        present(alert, animated: true)
+        return true
+    }
+
+    private func promptForLocationKeepAliveIfNeeded(force: Bool = false) {
+        guard !firstLaunchNoticeShowing else { return }
+        guard force || UserDefaults.standard.bool(forKey: "firstLaunchNotice.v1_5_44") else { return }
+        guard locationKeepAliveSwitch.isOn else { return }
+        let status = locationManager.authorizationStatus
+        guard status != .authorizedAlways else { return }
+        let promptKey = "locationKeepAlivePromptShown"
+        guard force || !UserDefaults.standard.bool(forKey: promptKey) else { return }
+        UserDefaults.standard.set(true, forKey: promptKey)
+        locationPromptShown = true
+        let alert = UIAlertController(
+            title: CWL("锁屏保活需要定位权限"),
+            message: CWL("为了避免锁屏后 CarPlay 画面卡住，CarWithin 需要使用「始终允许」的低精度定位保活。不会记录或上传位置坐标；不需要时可在此关闭。"),
+            preferredStyle: .alert
+        )
+        if status == .notDetermined {
+            alert.addAction(UIAlertAction(title: CWL("允许"), style: .default) { [weak self] _ in
+                self?.locationManager.requestAlwaysAuthorization()
+            })
+        }
+        alert.addAction(UIAlertAction(title: CWL("去设置"), style: .default) { _ in
+            guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+            UIApplication.shared.open(url)
+        })
+        alert.addAction(UIAlertAction(title: CWL("稍后"), style: .cancel))
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
+    }
+
+    private func startLocationKeepAlive() {
+        guard locationKeepAliveSwitch.isOn else { return }
+        let status = locationManager.authorizationStatus
+        switch status {
+        case .authorizedAlways:
+            awaitingAlwaysLocation = false
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.pausesLocationUpdatesAutomatically = false
+            locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+            locationManager.startUpdatingLocation()
+            if !locationKeepAliveRunning {
+                locationKeepAliveRunning = true
+                log("后台定位保持已开启（低精度，仅用于锁屏保活）")
+            }
+        case .authorizedWhenInUse, .notDetermined:
+            awaitingAlwaysLocation = true
+            locationManager.requestAlwaysAuthorization()
+        case .denied, .restricted:
+            awaitingAlwaysLocation = false
+            log("后台定位保持未开启：定位权限被拒绝或被限制")
+            statusLabel.text = CWL("请在系统设置中允许 CarWithin 始终使用位置信息。")
+        @unknown default:
+            break
+        }
+    }
+
+    private func stopLocationKeepAlive() {
+        guard locationKeepAliveRunning else { return }
+        locationKeepAliveRunning = false
+        locationManager.stopUpdatingLocation()
+        locationManager.allowsBackgroundLocationUpdates = false
+        log("后台定位保持已关闭")
+    }
     @objc private func appearanceChanged() {
         UserDefaults.standard.set(appearanceControl.selectedSegmentIndex, forKey: "carPlayAppearance")
         applyAppearance()
@@ -2114,6 +2238,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if locationKeepAliveSwitch.isOn {
+            switch manager.authorizationStatus {
+            case .authorizedAlways:
+                awaitingAlwaysLocation = false
+                if running { startLocationKeepAlive() }
+            case .denied, .restricted:
+                awaitingAlwaysLocation = false
+                log("后台定位保持未开启：定位权限被拒绝或被限制")
+            default:
+                break
+            }
+        }
         guard awaitingNetworkPermission, manager.authorizationStatus != .notDetermined else { return }
         awaitingNetworkPermission = false
         guard activeWiFiForm != nil else { return }
@@ -2677,6 +2813,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateCarLinkStatus(CWL("等待启动 CarPlay。"))
         carLinkPairingAlert?.dismiss(animated: true)
         running = false
+        stopLocationKeepAlive()
         sessionHasVehicleButton = false
         screenAdaptation?.cancel(); screenAdaptation = nil
         reportedScreen = nil; primaryViewer = nil; pendingRestartReason = nil
@@ -2894,6 +3031,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         tailingSevenAddressField.isEnabled = value
         niuAddressField.isEnabled = value
         niuMotionRefreshSwitch.isEnabled = value
+        niuAdaptivePacingSwitch.isEnabled = value
+        niuActiveDelaySwitch.isEnabled = value
+        niuWeakReconnectSwitch.isEnabled = value
+        niuStaticGlowSwitch.isEnabled = value
         ninebotVehicleAutoWakeSwitch.isEnabled = value
         zxmotoAddressField.isEnabled = value
         zxmotoPortField.isEnabled = value
@@ -3205,6 +3346,10 @@ extension ReceiverViewController {
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
         keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
         keepAliveSwitch.addTarget(self, action: #selector(keepAliveChanged), for: .valueChanged)
+        locationKeepAliveSwitch.isOn = defaults.object(forKey: "backgroundLocationKeepAlive") as? Bool ?? true
+        locationKeepAliveSwitch.addTarget(self, action: #selector(locationKeepAliveChanged), for: .valueChanged)
+        autoWiFiSwitch.isOn = defaults.object(forKey: "autoUseCurrentWiFi") as? Bool ?? true
+        autoWiFiSwitch.addTarget(self, action: #selector(autoWiFiChanged), for: .valueChanged)
         automaticVehiclePresetUpdate.isOn = defaults.object(forKey: Self.vehiclePresetAutoUpdateKey) as? Bool ?? true
         automaticVehiclePresetUpdate.addTarget(self, action: #selector(vehiclePresetUpdateSwitchChanged), for: .valueChanged)
         reloadVehiclePresets()
@@ -3275,6 +3420,14 @@ extension ReceiverViewController {
         niuAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         niuMotionRefreshSwitch.isOn = NiuVideoSettings.load().refreshAfterMotion
         niuMotionRefreshSwitch.addTarget(self, action: #selector(niuMotionRefreshChanged), for: .valueChanged)
+        niuAdaptivePacingSwitch.isOn = NiuVideoSettings.load().adaptiveFragmentPacing
+        niuAdaptivePacingSwitch.addTarget(self, action: #selector(niuAdaptivePacingChanged), for: .valueChanged)
+        niuActiveDelaySwitch.isOn = NiuVideoSettings.load().activeDelay
+        niuActiveDelaySwitch.addTarget(self, action: #selector(niuActiveDelayChanged), for: .valueChanged)
+        niuWeakReconnectSwitch.isOn = NiuVideoSettings.load().autoReconnectOnStall
+        niuWeakReconnectSwitch.addTarget(self, action: #selector(niuWeakReconnectChanged), for: .valueChanged)
+        niuStaticGlowSwitch.isOn = NiuVideoSettings.load().staticGlow
+        niuStaticGlowSwitch.addTarget(self, action: #selector(niuStaticGlowChanged), for: .valueChanged)
         defaults.register(defaults: [Self.ninebotVehicleAutoWakeKey: true])
         ninebotVehicleAutoWakeSwitch.isOn = defaults.bool(forKey: Self.ninebotVehicleAutoWakeKey)
         ninebotVehicleAutoWakeSwitch.addTarget(self, action: #selector(ninebotVehicleAutoWakeChanged), for: .valueChanged)
@@ -3324,6 +3477,35 @@ extension ReceiverViewController {
                 field.inputAccessoryView = toolbar
             }
         }
+    }
+
+    @objc private func niuStaticGlowChanged() {
+        guard !running else { return }
+        var settings = NiuVideoSettings.load()
+        settings.staticGlow = niuStaticGlowSwitch.isOn
+        settings.save()
+    }
+
+    @objc private func niuWeakReconnectChanged() {
+        guard !running else { return }
+        var settings = NiuVideoSettings.load()
+        settings.autoReconnectOnStall = niuWeakReconnectSwitch.isOn
+        settings.save()
+    }
+
+    @objc private func niuActiveDelayChanged() {
+        guard !running else { return }
+        var settings = NiuVideoSettings.load()
+        settings.activeDelay = niuActiveDelaySwitch.isOn
+        settings.save()
+        refreshNiuIdleStatus()
+    }
+
+    @objc private func niuAdaptivePacingChanged() {
+        guard !running else { return }
+        var settings = NiuVideoSettings.load()
+        settings.adaptiveFragmentPacing = niuAdaptivePacingSwitch.isOn
+        settings.save()
     }
 
     @objc private func niuMotionRefreshChanged() {
@@ -3822,8 +4004,9 @@ extension ReceiverViewController {
                 SettingsSection("电池", [
                     .page("电池与 BMS", icon: ("battery.100", .systemGreen)) { [unowned self] in self.antBMS.settingsPage() }
                 ]),
-                SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › CarWithin」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
+                SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › CarWithin」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。「始终使用位置信息」以低精度定位做锁屏保活，只能保 CarWithin 自身，不能保证高德等第三方导航不被系统挂起；不需要时请关闭。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
                     .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
+                    .control(CWL("始终使用位置信息"), icon: ("location.fill", .systemBlue), locationKeepAliveSwitch),
                     .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
                 ]),
                 SettingsSection(CWL("支持"), [
@@ -4035,7 +4218,7 @@ extension ReceiverViewController {
                 row.checked = { NiuVideoSettings.load().resolution == resolution }
                 return row
             }
-            return [SettingsSection(footer: CWL("默认 800×480 与官方投屏一致。较低分辨率能减轻仪表解码压力，但仪表若不缩放画面，可能不会铺满屏幕。修改后下次启动 CarPlay 生效。"), rows)]
+            return [SettingsSection(footer: CWL("默认 800×480 与官方投屏一致。较低分辨率能减轻仪表解码压力，但仪表若不缩放画面，可能不会铺满屏幕。小牛 U3 Pro 4.3 寸请选「568×320（4.3 寸 U3 Pro）」试试（CarPlay 短边最小 320，仪表需支持缩放）。修改后下次启动 CarPlay 生效。"), rows)]
         }
     }
 
@@ -4150,6 +4333,79 @@ extension ReceiverViewController {
                 return row
             }
             return [SettingsSection(footer: CWL("CarPlay 源只有 30 FPS 时，输出设 60 FPS 也不会产生更多新画面，实际主要靠码率提升清晰度。改成 60 FPS 后源画面每帧运动量减半，P 帧更小，仪表解码压力更低；代价是手机解码/编码负载上升。修改后需重新启动 CarPlay。"), rows)]
+        }
+    }
+
+    fileprivate func niuStaticFlashPage() -> SettingsPageController {
+        page(CWL("静止黑场间隔")) { [unowned self] in
+            let rows = NiuStaticFlash.allCases.map { interval in
+                var row = SettingsRow.action(interval.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.staticFlash = interval
+                    settings.save()
+                    self.refreshNiuIdleStatus()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().staticFlash == interval }
+                return row
+            }
+            return [SettingsSection(footer: CWL("画面静止 N 秒后启动所选“黑场方式”：呼吸光影/水波用连续小变化持续刷新；黑场/暗场插入一帧全屏变化。专门解决“静止区域慢慢花屏、自动刷新只刷新红绿灯”的问题。间隔越短越不容易积累花屏，但动画/闪场越频繁；建议 10–15 秒起步。主动延迟开启时此功能暂停。修改后下次启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuStaticFlashStylePage() -> SettingsPageController {
+        page(CWL("黑场方式")) { [unowned self] in
+            let rows = NiuStaticFlashStyle.allCases.map { style in
+                var row = SettingsRow.action(style.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.staticFlashStyle = style
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().staticFlashStyle == style }
+                return row
+            }
+            return [SettingsSection(footer: CWL("呼吸光影（推荐）：整屏亮度轻微呼吸 + 缓慢移动柔光，用 10 Hz 小 P 帧持续刷新，最不容易触发仪表大帧缓冲；水波光影：在此基础上加轻微涟漪；暗场/黑场：一帧全屏变化。静止时才会触发，行驶中画面变化不会插入。"), rows)]
+        }
+    }
+
+    fileprivate func niuDelayPage() -> SettingsPageController {
+        let values = (1...20).map { Double($0) / 10 }
+        return page(CWL("延迟时间")) { [unowned self] in
+            let current = NiuVideoSettings.load().delaySeconds
+            let rows = values.map { value in
+                var row = SettingsRow.action(String(format: "%.1f 秒", value)) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.delaySeconds = value
+                    settings.save()
+                    self.refreshNiuIdleStatus()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { abs(NiuVideoSettings.load().delaySeconds - value) < 0.01 }
+                return row
+            }
+            return [SettingsSection(footer: CWL("仅在「主动延迟」开启时生效。仪表显示的是 N 秒前的画面：延迟越大，越能吸收源帧/编码/发送的抖动，但导航转弯和路况提示也会滞后 N 秒；建议从 0.3–0.5 秒开始测试。输出帧率仍使用上面的「帧率」设置（10–60 FPS）。主动延迟开启时，定时自动刷新和大变化后刷新会暂停，避免清空延迟队列造成周期性卡顿；需要时手动点「刷新画面」。修改后下次启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuGOPPage() -> SettingsPageController {
+        page(CWL("关键帧间隔")) { [unowned self] in
+            let rows = NiuGOP.allCases.map { gop in
+                var row = SettingsRow.action(gop.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.gop = gop
+                    settings.save()
+                    self.refreshNiuIdleStatus()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().gop == gop }
+                return row
+            }
+            return [SettingsSection(footer: CWL("1 秒恢复最快，但关键帧最频繁、单帧最大；2–3 秒减少大关键帧突发，通常能减轻拖移花屏；5 秒更省但恢复更慢。静止时仍会每秒补 IDR，出现问题时也可随时点「刷新画面」。修改后下次启动 CarPlay 生效。"), rows)]
         }
     }
 
@@ -4471,15 +4727,84 @@ extension ReceiverViewController {
 
     fileprivate func wifiPage() -> SettingsPageController { wifiForm(adding: false) }
 
-    private func wifiForm(adding: Bool) -> SettingsPageController {
+    @objc private func autoWiFiChanged() {
+        UserDefaults.standard.set(autoWiFiSwitch.isOn, forKey: "autoUseCurrentWiFi")
+        if autoWiFiSwitch.isOn { autoSelectCurrentWiFiPreset() }
+    }
+
+    /// 自动模式下只选用“已有预设”的当前 Wi-Fi，不读取系统密码。
+    private func autoSelectCurrentWiFiPreset() {
+        guard autoWiFiSwitch.isOn, !running, !waitingForNetwork, !fetchingNetwork, canDetectWiFiName else { return }
+        let authorization = locationManager.authorizationStatus
+        guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways else { return }
+        NEHotspotNetwork.fetchCurrent { [weak self] network in
+            DispatchQueue.main.async {
+                guard let self, self.autoWiFiSwitch.isOn, !self.running, !self.waitingForNetwork,
+                      let ssid = network?.ssid, !ssid.isEmpty else { return }
+                guard WiFiPresetStore.presets().contains(where: { $0.ssid == ssid }),
+                      WiFiPresetStore.selected()?.ssid != ssid else { return }
+                if let preset = WiFiPresetStore.presets().first(where: { $0.ssid == ssid }) {
+                    self.applyWiFiPreset(preset)
+                }
+            }
+        }
+    }
+
+    private func useCurrentWiFi() {
+        guard canDetectWiFiName else {
+            alert(CWL("无法读取 Wi-Fi 名称"), CWL("当前构建未开启 Wi-Fi 名称读取。"))
+            return
+        }
+        let authorization = locationManager.authorizationStatus
+        guard authorization == .authorizedWhenInUse || authorization == .authorizedAlways else {
+            awaitingNetworkPermission = true
+            locationManager.requestWhenInUseAuthorization()
+            alert(CWL("需要定位权限"), CWL("请允许 CarWithin 使用定位以读取当前 Wi-Fi 名称。"))
+            return
+        }
+        guard !fetchingNetwork else { return }
+        fetchingNetwork = true
+        NEHotspotNetwork.fetchCurrent { [weak self] network in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.fetchingNetwork = false
+                guard let network, !network.ssid.isEmpty else {
+                    self.alert(CWL("未读取到 Wi-Fi"), CWL("请确认 iPhone 已加入 Wi-Fi，然后重试。"))
+                    return
+                }
+                let ssid = network.ssid
+                self.ssidField.text = ssid
+                self.passwordLoadedForSSID = nil
+                self.loadWiFiPassword()
+                if let preset = WiFiPresetStore.presets().first(where: { $0.ssid == ssid }) {
+                    self.applyWiFiPreset(preset)
+                    self.alert(CWL("已选择当前 Wi-Fi"), CWL("已选用「{1}」，并从 CarWithin 的钥匙串读取密码。", [ssid]))
+                    return
+                }
+                WiFiPresetStore.upsert(ssid: ssid, channel: 36, isOpen: !network.isSecure)
+                self.refreshWiFiPresetMenu()
+                self.refreshNetworkSummary()
+                if !network.isSecure || !(self.passwordField.text ?? "").isEmpty {
+                    self.alert(CWL("已添加当前 Wi-Fi"), CWL("已添加「{1}」。", [ssid]))
+                } else {
+                    let form = self.wifiForm(adding: true, initialSSID: ssid)
+                    (self.settingsNavigation?.topViewController ?? self).navigationController?
+                        .pushViewController(form, animated: true)
+                }
+            }
+        }
+    }
+
+    private func wifiForm(adding: Bool, initialSSID: String? = nil) -> SettingsPageController {
         let editable = !running && !waitingForNetwork
         let form = UUID()
         let previous = (ssidField.text, passwordField.text, channelField.text,
                         openNetworkSwitch.isOn, passwordLoadedForSSID, passwordStatus.text)
         let isAdding = adding && editable
         if isAdding {
-            ssidField.text = ""; passwordField.text = ""; channelField.text = "36"
+            ssidField.text = initialSSID ?? ""; passwordField.text = ""; channelField.text = "36"
             openNetworkSwitch.isOn = false; passwordLoadedForSSID = nil; passwordStatus.text = nil
+            if initialSSID != nil { loadWiFiPassword() }
         }
         activeWiFiForm = form
         let title = isAdding ? CWL("添加 Wi-Fi") : editable ? CWL("编辑 Wi-Fi") : CWL("Wi-Fi 与网络")
@@ -4540,8 +4865,12 @@ extension ReceiverViewController {
         page(CWL("Wi-Fi 预设")) { [unowned self] in
             let presets = WiFiPresetStore.presets()
             let editable = !running && !waitingForNetwork
+            let currentSection = SettingsSection(footer: CWL("iOS 不向 App 提供系统 Wi-Fi 密码。这里会自动读取当前 SSID，并从 CarWithin 的 Keychain 读取该网络之前保存的密码；如果换签名导致 Keychain 不可用，仍需输入一次。"), editable ? [
+                .action(CWL("使用当前 Wi-Fi"), icon: ("wifi", .systemBlue)) { [unowned self] in self.useCurrentWiFi() },
+                .control(CWL("自动使用当前 Wi-Fi"), icon: ("arrow.triangle.2.circlepath", .systemTeal), autoWiFiSwitch)
+            ] : [])
             guard !presets.isEmpty else {
-                return [SettingsSection(footer: editable ? CWL("添加预设后，切换网络时可直接选用。") : editingLockedFooter, editable ? [
+                return [currentSection, SettingsSection(footer: editable ? CWL("添加预设后，切换网络时可直接选用。") : editingLockedFooter, editable ? [
                     .page(CWL("添加 Wi-Fi"), icon: ("plus", .systemBlue)) { [unowned self] in self.wifiForm(adding: true) }
                 ] : [])]
             }
@@ -4566,7 +4895,7 @@ extension ReceiverViewController {
                 if !editable { row.onDelete = nil }
                 return row
             }
-            var sections = [SettingsSection(footer: editable ? CWL("轻点选用，左滑后确认删除。") : editingLockedFooter, rows)]
+            var sections = [currentSection, SettingsSection(footer: editable ? CWL("轻点选用，左滑后确认删除。") : editingLockedFooter, rows)]
             if editable {
                 sections.append(SettingsSection([.page(CWL("编辑当前预设"), icon: ("pencil", .systemBlue)) { [unowned self] in self.wifiPage() }]))
             }
@@ -4861,14 +5190,17 @@ extension ReceiverViewController {
         case .niu:
             let niuSettings = NiuVideoSettings.load()
             return [
-                SettingsSection(outputMode.title, footer: CWL("iPhone 先加入「NIU Link+」仪表热点，再启动 CarPlay。仪表没有触屏，导航操作请在 iPhone 上完成。默认 800×480、60 FPS、6 Mbps、极清、源 60 FPS、逐片 1 ms、自动刷新 3 秒、大变化后刷新，顶部默认避让 48 px（可在「CarPlay 显示区域」调整）。拖动地图后仍有彩色噪点时，先点「刷新仪表画面」；长期仍有则提高「码率/画质」，或把「CarPlay 源帧率」改成 60 FPS 让每帧运动量减半。开启「大变化后刷新画面」后，拖动或大幅重绘结束约 0.3 秒会自动重建一次编码器并补新 IDR。修改分辨率/帧率/画质/源帧率后需重新启动 CarPlay 生效。"), [
+                SettingsSection(outputMode.title, footer: CWL("iPhone 先加入「NIU Link+」仪表热点，再启动 CarPlay。仪表没有触屏，导航操作请在 iPhone 上完成。1.5.43 默认 800×480、60 FPS、6 Mbps、极清、源 60 FPS、关键帧 2 秒、逐片 1 ms + 自适应分片、静止呼吸光影 15 秒、自动刷新 3 秒、大变化后刷新，顶部默认避让 48 px（可在「CarPlay 显示区域」调整）。「始终使用位置信息」默认开启，首次启动会提示授权。主动延迟默认关闭（0.5 秒档），需要时手动开启。拖动地图出现彩色噪点时，优先试「自适应分片间隔」和「刷新画面」；单帧超过 32 KB 时日志会告警。「静止黑场间隔」在画面静止 N 秒后启动静止动态层：默认呼吸光影，用连续小变化刷新仪表；也可选黑场/暗场/水波（5–30 秒）。连续动画不会每隔几秒发大 IDR。开启「主动延迟」后仪表显示的是 N 秒前的画面，导航提示会同步滞后，输出帧率仍取上面「帧率」设置；主动延迟开启时静止黑场暂停。拖动地图后仍有彩色噪点时，先点「刷新仪表画面」；长期仍有则提高「码率/画质」，或把「CarPlay 源帧率」改成 60 FPS 让每帧运动量减半。开启「大变化后刷新画面」后，拖动或大幅重绘结束约 0.3 秒会自动重建一次编码器并补新 IDR。修改分辨率/帧率/画质/源帧率后需重新启动 CarPlay 生效。"), [
                     .field(CWL("仪表 IP 地址"), niuAddressField, placeholder: "192.168.1.1"),
                     .info(CWL("发送规格"), "\(niuSettings.resolution.title) · H.264 · \(niuSettings.frameRate.rawValue) FPS · \(niuSettings.bitrate / 1000) kbps · 源 \(niuSettings.sourceFrameRate.rawValue) FPS"),
                     .page(CWL("帧率"), detail: { "\(NiuVideoSettings.load().frameRate.rawValue) FPS" }) { [unowned self] in self.niuFrameRatePage() },
+                    .page(CWL("关键帧间隔"), detail: { "\(NiuVideoSettings.load().gop.rawValue) 秒" }) { [unowned self] in self.niuGOPPage() },
                     .page(CWL("分辨率"), detail: { NiuVideoSettings.load().resolution.title }) { [unowned self] in self.niuResolutionPage() },
                     .page(CWL("画质"), detail: { NiuVideoSettings.load().quality.title }) { [unowned self] in self.niuQualityPage() },
                     .page(CWL("码率"), detail: { NiuVideoSettings.load().bitrateLimit.title }) { [unowned self] in self.niuBitratePage() },
                     .page(CWL("CarPlay 源帧率"), detail: { "\(NiuVideoSettings.load().sourceFrameRate.rawValue) FPS" }) { [unowned self] in self.niuSourceFrameRatePage() },
+                    .control(CWL("主动延迟"), icon: ("clock.arrow.circlepath", .systemIndigo), niuActiveDelaySwitch),
+                    .page(CWL("延迟时间"), detail: { String(format: "%.1f 秒", NiuVideoSettings.load().delaySeconds) }) { [unowned self] in self.niuDelayPage() },
                     .action(CWL("逐片发送（兼容模式）"), icon: ("square.stack.3d.up", .systemBlue), detail: { NiuVideoSettings.load().fragmentedWrite ? CWL("开") : CWL("关") }) { [unowned self] in
                         guard !self.running else { return }
                         var settings = NiuVideoSettings.load()
@@ -4877,7 +5209,11 @@ extension ReceiverViewController {
                         (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
                     },
                     .page(CWL("逐片发送间隔"), detail: { "\(NiuVideoSettings.load().fragmentDelayMs) ms" }) { [unowned self] in self.niuFragmentDelayPage() },
+                    .control(CWL("自适应分片间隔"), icon: ("slider.horizontal.3", .systemTeal), niuAdaptivePacingSwitch),
                     .page(CWL("自动刷新画面"), detail: { NiuVideoSettings.load().autoRefresh.title }) { [unowned self] in self.niuAutoRefreshPage() },
+                    .page(CWL("静止黑场间隔"), detail: { NiuVideoSettings.load().staticFlash.title }) { [unowned self] in self.niuStaticFlashPage() },
+                    .page(CWL("黑场方式"), detail: { NiuVideoSettings.load().staticFlashStyle.title }) { [unowned self] in self.niuStaticFlashStylePage() },
+                    .control(CWL("显示呼吸光圈（白圈）"), icon: ("circle.dotted", .systemTeal), niuStaticGlowSwitch),
                     .control(CWL("大变化后刷新画面"), icon: ("waveform.path.ecg", .systemTeal), niuMotionRefreshSwitch),
                     .action(CWL("刷新画面（不重连）"), icon: ("arrow.clockwise", .systemGreen), detail: { CWL("暂停 1 秒并重建，画面短暂停顿") }) { [unowned self] in
                         self.receiver.refreshNiuVideo()
@@ -4887,6 +5223,7 @@ extension ReceiverViewController {
                         self.receiver.reconnectNiuVideo()
                         self.log("小牛投屏：手动重连仪表")
                     },
+                    .control(CWL("链路卡顿自动重连"), icon: ("wifi.exclamationmark", .systemOrange), niuWeakReconnectSwitch),
                     .info(CWL("传输"), "TCP 11119 · 4096 字节分片"),
                     .note(niuStatus)
                 ]),
@@ -5386,22 +5723,46 @@ extension ReceiverViewController {
 
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
-            [
+            var sections: [SettingsSection] = [
                 SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                     self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
-                }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
-                    LocalDiagnosticLog.export { [weak self] url in
-                        guard let self, let url else { return }
-                        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                        sheet.popoverPresentationController?.sourceView = self.view
-                        sheet.popoverPresentationController?.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
-                        var presenter: UIViewController = self
-                        while let next = presenter.presentedViewController { presenter = next }
-                        presenter.present(sheet, animated: true)
+                }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue), detail: { LogExportDestination.folderName ?? CWL("每次选择") }) { [unowned self] in
+                    if LogExportDestination.folderName != nil {
+                        LocalDiagnosticLog.exportToChosenFolder { [weak self] url in
+                            guard let self else { return }
+                            if let url {
+                                self.alert(CWL("已导出"), CWL("日志已写入：\n{1}", [url.path]))
+                            } else {
+                                self.alert(CWL("导出失败"), CWL("请重新选择导出文件夹，或检查文件访问权限。"))
+                            }
+                        }
+                    } else {
+                        LocalDiagnosticLog.export { [weak self] url in
+                            guard let self, let url else { return }
+                            let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+                            sheet.popoverPresentationController?.sourceView = self.view
+                            sheet.popoverPresentationController?.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
+                            var presenter: UIViewController = self
+                            while let next = presenter.presentedViewController { presenter = next }
+                            presenter.present(sheet, animated: true)
+                        }
                     }
                 }])
             ]
+            var exportRows: [SettingsRow] = [
+                .action(CWL("选择导出文件夹"), icon: ("folder.badge.plus", .systemBlue), detail: { LogExportDestination.folderName ?? CWL("未选择") }) { [unowned self] in
+                    self.chooseLogExportFolder()
+                }
+            ]
+            if LogExportDestination.folderName != nil {
+                exportRows.append(.action(CWL("恢复每次选择"), icon: ("arrow.counterclockwise", .systemGray)) { [unowned self] in
+                    LogExportDestination.clear()
+                    self.reloadVisibleSettings()
+                })
+            }
+            sections.append(SettingsSection(footer: CWL("选择后，「导出诊断日志」会直接写入该文件夹，不再弹出分享面板。路径保存在本机；如果文件夹被移动或删除，需要重新选择。"), exportRows))
+            return sections
         }
         logView.constraints.filter { $0.firstAttribute == .height }.forEach { $0.constant = 380 }
         controller.onAppear = { [unowned self] in
@@ -5432,6 +5793,14 @@ extension ReceiverViewController {
             }
         }
         return sections
+    }
+
+    private func chooseLogExportFolder() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        logFolderPicker = picker
+        (settingsNavigation?.topViewController ?? self).present(picker, animated: true)
     }
 
     private func diagnosticsSection() -> SettingsSection {
@@ -5518,6 +5887,18 @@ extension ReceiverViewController {
 
 extension ReceiverViewController: UIDocumentPickerDelegate {
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if controller === logFolderPicker {
+            logFolderPicker = nil
+            guard let url = urls.first else { return }
+            do {
+                try LogExportDestination.set(url)
+                alert(CWL("已选择导出位置"), CWL("之后的诊断日志会直接导出到：\n{1}", [url.path]))
+                reloadVisibleSettings()
+            } catch {
+                alert(CWL("无法使用该文件夹"), error.localizedDescription)
+            }
+            return
+        }
         if controller === vehiclePresetPicker {
             vehiclePresetPicker = nil
             guard let url = urls.first else { return }

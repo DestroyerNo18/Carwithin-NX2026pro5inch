@@ -25,6 +25,23 @@ enum WiFiPresetStore {
         return values.sorted { $0.ssid.localizedStandardCompare($1.ssid) == .orderedAscending }
     }
 
+    /// 重装/换签名后，若 Keychain 仍可访问，按已保存密码恢复 SSID 列表。
+    static func restoreFromKeychain() {
+        let saved = WiFiCredentials.ssids()
+        guard !saved.isEmpty else { return }
+        var values = presets()
+        var changed = false
+        for ssid in saved where !values.contains(where: { $0.ssid == ssid }) {
+            values.append(WiFiPreset(ssid: ssid, channel: 36, isOpen: false))
+            changed = true
+        }
+        guard changed else { return }
+        persist(values)
+        if UserDefaults.standard.string(forKey: selectedKey) == nil {
+            UserDefaults.standard.set(values.first?.ssid, forKey: selectedKey)
+        }
+    }
+
     static func selected() -> WiFiPreset? {
         let values = presets()
         guard !values.isEmpty else { return nil }

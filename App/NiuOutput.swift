@@ -25,8 +25,13 @@ final class NiuOutput: @unchecked Sendable {
     /// 静止画面最多重复发送的间隔（秒）。1 秒一个 IDR，避免长期只有 P 帧导致
     /// 仪表解码器参考漂移；比 5 秒更积极，代价是静态时约 20–40 KB/s。
     static let staticKeepAlive = 1.0
+    /// 主动延迟缓冲上限（帧）。2 秒 × 60 FPS 再加余量。
+    static let maximumDelayedFrames = 150
 
     private let queue = DispatchQueue(label: "CarWithin.niu", qos: .userInitiated)
+    private let overlayLock = NSLock()
+    private var storedBMSOverlay: CGImage?
+    private var storedBMSConfiguration = ANTBMSCardConfiguration()
     private var session: Session?
 
     deinit { stop() }
@@ -38,12 +43,23 @@ final class NiuOutput: @unchecked Sendable {
                            settings: NiuVideoSettings.load(), onState: onState, onLog: onLog,
                            requestKeyframe: requestKeyframe)
         session = next
+        let overlay = overlayLock.withLock { (storedBMSOverlay, storedBMSConfiguration) }
+        next.setBMSOverlay(overlay.0, configuration: overlay.1)
         next.start()
     }
 
     func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
         guard codec == .h264 else { return }
         session?.append(data, keyframe: keyframe)
+    }
+
+    /// 把 BMS 悬浮窗合成进真正发给仪表的画面；手机预览层的悬浮窗不会进入编码流。
+    func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
+        overlayLock.withLock {
+            storedBMSOverlay = image
+            storedBMSConfiguration = configuration
+        }
+        session?.setBMSOverlay(image, configuration: configuration)
     }
 
     /// 内部刷新：暂停发送一瞬间、请求 CarPlay 关键帧并重建编解码器，不重连 NIU TCP。
@@ -88,6 +104,21 @@ final class NiuOutput: @unchecked Sendable {
         private var lastMotionAt = 0.0
         private var lastMotionRefreshAt = -Double.infinity
         private var previousSample: [UInt8]?
+        private var bmsOverlay: CIImage?
+        private var bmsConfiguration = ANTBMSCardConfiguration()
+        private var delayGeneration = 0
+        private var delayPending = 0
+        private var lastActivityAt = ProcessInfo.processInfo.systemUptime
+        private var lastSourceAt = ProcessInfo.processInfo.systemUptime
+        private var lastSuccessfulWriteAt = 0.0
+        private var backlogSince: Double?
+        private var lastStaticFlashAt = -Double.infinity
+        private var pendingStaticFlash = false
+        private var pendingStaticRestore = false
+        private var animationWasActive = false
+        private var cachedAnimationPhase = -1
+        private var cachedAnimationFrame: CVPixelBuffer?
+        private lazy var animationCompositor = CIContext(options: [.cacheIntermediates: false])
 
         private var socket: TailingSocket?
         private var socketGeneration = 0
@@ -108,6 +139,7 @@ final class NiuOutput: @unchecked Sendable {
         private var lastSentHash: UInt64?
         private var lastSentAt = -Double.infinity
         private var lastSentWasKeyframe = false
+        private var lastFrameSizeWarning = -Double.infinity
         private var maxFrameBytes = 0
         private var framesSent = 0
         private var skippedStatic = 0
@@ -160,8 +192,16 @@ final class NiuOutput: @unchecked Sendable {
                             break
                         }
                         lastProblem = nil
-                        lock.withLock { refreshing = false }
+                        lock.withLock {
+                            refreshing = false
+                            lastSourceAt = ProcessInfo.processInfo.systemUptime
+                            lastSuccessfulWriteAt = ProcessInfo.processInfo.systemUptime
+                            backlogSince = nil
+                        }
                         onLog("小牛投屏：已连接 \(local) → \(targetAddress):\(NiuProtocol.port)")
+                        if settings.activeDelay, settings.delaySeconds > 0 {
+                            onLog("小牛投屏：主动延迟 \(String(format: "%.1f", settings.delaySeconds)) 秒，输出 \(settings.frameRate.rawValue) FPS")
+                        }
                         // 新连接的第一帧必须是 IDR，仪表才能独立开始解码。
                         queue.sync { [self] in
                             encoder?.invalidate()
@@ -249,7 +289,10 @@ final class NiuOutput: @unchecked Sendable {
             DispatchQueue.global(qos: .utility).async { [self] in
                 do {
                     while active {
-                        let header = try socket.readExactly(4, timeout: nil, waitForFirstByte: true)
+                        // 20 秒没有收到仪表任何回包（06 心跳/应答）就认为链路已死，触发重连。
+                        let watchdog = settings.autoReconnectOnStall
+                        let header = try socket.readExactly(4, timeout: watchdog ? 20 : nil,
+                                                            waitForFirstByte: !watchdog)
                         guard header[0] == 0x5A, header[1] == 0xA5 else {
                             throw TailingError.protocolFailure(CWL("小牛回包帧头错误"))
                         }
@@ -260,7 +303,11 @@ final class NiuOutput: @unchecked Sendable {
                         if length > 0 { _ = try socket.readExactly(length, timeout: 5) }
                     }
                 } catch {
-                    // 主动停止时 close 会唤醒读取，这里无需再报错。
+                    let wasActive = active
+                    let refreshing = lock.withLock { self.refreshing }
+                    if wasActive, !refreshing {
+                        onLog("小牛投屏：仪表回包超时/断开，准备重连")
+                    }
                 }
                 markClosed(generation)
             }
@@ -277,19 +324,56 @@ final class NiuOutput: @unchecked Sendable {
                     Thread.sleep(forTimeInterval: min(pausedUntil - now, 0.02))
                     continue
                 }
-                if settings.autoRefresh != .off,
+                if settings.autoReconnectOnStall {
+                    let (lastSource, lastWrite) = lock.withLock { (lastSourceAt, lastSuccessfulWriteAt) }
+                    let maxGap = settings.activeDelay ? settings.delaySeconds + 4 : 4
+                    if now - lastSource < 2, lastWrite > 0, now - lastWrite > maxGap {
+                        onLog("小牛投屏：\(Int(now - lastWrite)) 秒没有发送成功，自动重连")
+                        report("Wi-Fi 链路卡顿，正在重连仪表…")
+                        throw TailingError.timeout(CWL("发送停滞"))
+                    }
+                    if let pending = try? socket.pendingOutputBytes(), pending > 96 * 1024 {
+                        if backlogSince == nil { backlogSince = now }
+                        if let since = backlogSince, now - since > 3 {
+                            onLog("小牛投屏：TCP 发送积压 \(pending / 1024) KB，可能 Wi-Fi 弱，自动重连")
+                            report("Wi-Fi 链路积压，正在重连仪表…")
+                            throw TailingError.timeout(CWL("网络积压"))
+                        }
+                    } else {
+                        backlogSince = nil
+                    }
+                }
+                // 主动延迟模式下不走定时/大变化刷新：刷新会清空延迟队列，
+                // 每 3 秒一次会造成周期性卡顿。需要时用手动刷新。
+                let staticAnimation = isStaticAnimationActive(at: now)
+                if staticAnimation != animationWasActive {
+                    animationWasActive = staticAnimation
+                    onLog(staticAnimation
+                        ? "小牛投屏：静止动态层已开启（\(settings.staticFlashStyle.title)），用连续小变化刷新仪表"
+                        : "小牛投屏：静止动态层已关闭")
+                }
+                if !settings.activeDelay, !settings.staticFlashStyle.isAnimation, settings.autoRefresh != .off,
                    now - lastAutoRefresh >= Double(settings.autoRefresh.rawValue) {
                     lastAutoRefresh = now
                     requestSoftRefresh(pause: settings.autoRefresh.pause, resetSource: false, quiet: true)
                     continue
                 }
-                if settings.refreshAfterMotion {
+                if !settings.activeDelay, settings.refreshAfterMotion {
                     let (active, lastAt) = lock.withLock { (motionActive, lastMotionAt) }
                     if active, now - lastAt >= 0.3, now - lastMotionRefreshAt >= 0.8 {
                         lock.withLock { motionActive = false }
                         lastMotionRefreshAt = now
                         requestSoftRefresh(pause: 0.15, resetSource: false, quiet: true)
                         continue
+                    }
+                }
+                if !settings.activeDelay, !settings.staticFlashStyle.isAnimation, settings.staticFlash != .off {
+                    let interval = Double(settings.staticFlash.rawValue)
+                    let lastActivity = lock.withLock { lastActivityAt }
+                    let flashing = lock.withLock { pendingStaticFlash || pendingStaticRestore }
+                    if !flashing, now - lastActivity >= interval, now - lastStaticFlashAt >= interval {
+                        lastStaticFlashAt = now
+                        lock.withLock { pendingStaticFlash = true }
                     }
                 }
                 if now < next {
@@ -309,23 +393,30 @@ final class NiuOutput: @unchecked Sendable {
                     let packets = NiuProtocol.packets(for: frame.data, level: spsLevel)
                     if !packets.isEmpty {
                         if settings.fragmentedWrite {
-                            // 逐片 write 并留 1 ms：部分仪表固件对整帧大突发会丢尾部，
-                            // 表现为彩色噪点/半帧花屏。
+                            // 逐片 write：部分仪表固件对整帧大突发会丢尾部，表现为彩色噪点/半帧花屏。
+                            // 自适应模式按帧体积决定间隔：大帧慢发、小帧快发。
+                            let delay = fragmentDelaySeconds(for: frame.data.count)
                             for packet in packets {
                                 try socket.write(packet, timeout: 2)
+                                lock.withLock { lastSuccessfulWriteAt = ProcessInfo.processInfo.systemUptime }
                                 bytesSent += packet.count
-                                if settings.fragmentDelayMs > 0 {
-                                    Thread.sleep(forTimeInterval: Double(settings.fragmentDelayMs) / 1000)
+                                if delay > 0 {
+                                    Thread.sleep(forTimeInterval: delay)
                                 }
                             }
                         } else {
                             var buffer = Data()
                             for packet in packets { buffer.append(packet) }
                             try socket.write(buffer, timeout: 2)
+                            lock.withLock { lastSuccessfulWriteAt = ProcessInfo.processInfo.systemUptime }
                             bytesSent += buffer.count
                         }
                         framesSent += 1
                         maxFrameBytes = max(maxFrameBytes, frame.data.count)
+                        if frame.data.count > 32 * 1024, now - lastFrameSizeWarning >= 10 {
+                            lastFrameSizeWarning = now
+                            onLog("小牛 H.264：单帧 \(frame.data.count / 1024) KB，超过 32 KB 建议上限，可能触发仪表缓冲")
+                        }
                     }
                 }
                 if now - lastReport >= 5 {
@@ -351,6 +442,11 @@ final class NiuOutput: @unchecked Sendable {
         }
 
         func append(_ data: Data, keyframe: Bool) {
+            lock.withLock { lastSourceAt = ProcessInfo.processInfo.systemUptime }
+            if settings.activeDelay, settings.delaySeconds > 0 {
+                appendDelayed(data, keyframe: keyframe)
+                return
+            }
             var resetDecoder = false
             var accepted = false
             lock.lock()
@@ -392,6 +488,57 @@ final class NiuOutput: @unchecked Sendable {
                 defer { lock.withLock { queued -= 1 } }
                 guard lock.withLock({ !cancelled && acceptingFrames }) else { return }
                 autoreleasepool { decode(data, keyframe: keyframe) }
+            }
+        }
+
+        func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
+            queue.async { [self] in
+                bmsOverlay = image.map { CIImage(cgImage: $0) }
+                bmsConfiguration = configuration
+                cachedAnimationPhase = -1
+                cachedAnimationFrame = nil
+            }
+        }
+
+        /// 主动延迟：把源 AU 延迟 N 秒再交给解码链；输出帧率仍由 pump 的 settings.frameRate 控制。
+        /// 这样仪表看到的是“N 秒前的直播”，但收发节奏更平滑。
+        private func appendDelayed(_ data: Data, keyframe: Bool) {
+            var accepted = false
+            var reset = false
+            var generation = 0
+            lock.lock()
+            if !cancelled, acceptingFrames {
+                if delayPending >= NiuOutput.maximumDelayedFrames {
+                    delayGeneration &+= 1
+                    delayPending = 0
+                    reset = true
+                }
+                delayPending += 1
+                generation = delayGeneration
+                accepted = true
+            }
+            lock.unlock()
+            if reset {
+                queue.async { [self] in
+                    guard active else { return }
+                    decoder?.invalidate()
+                    decoder = nil
+                    previousSample = nil
+                    waitingForIDR = true
+                    lock.withLock { decoded = nil; decodeError = nil }
+                    requestKeyframeThrottled(force: true)
+                }
+            }
+            guard accepted else { return }
+            let delay = settings.delaySeconds
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                let valid = self.lock.withLock {
+                    generation == self.delayGeneration && !self.cancelled && self.acceptingFrames
+                }
+                guard valid else { return }
+                self.lock.withLock { self.delayPending = max(0, self.delayPending - 1) }
+                autoreleasepool { self.decode(data, keyframe: keyframe) }
             }
         }
 
@@ -439,10 +586,16 @@ final class NiuOutput: @unchecked Sendable {
                 if let error { throw error }
                 if let image {
                     latest = image
-                    if detectMotion(image) {
+                    let ratio = motionRatio(image)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    // 大范围拖动才算“画面活动”，红绿灯倒计时/车辆图标不会阻止静态动画。
+                    if ratio > 0.18 {
+                        lock.withLock { lastActivityAt = now }
+                    }
+                    if settings.refreshAfterMotion, ratio > 0.08 {
                         lock.withLock {
                             motionActive = true
-                            lastMotionAt = ProcessInfo.processInfo.systemUptime
+                            lastMotionAt = now
                         }
                     }
                 }
@@ -458,11 +611,33 @@ final class NiuOutput: @unchecked Sendable {
         }
 
         private func encode(at now: Double) -> H264EncodedFrame? {
-            guard let image = latest else { return nil }
+            var isFlash = false
+            var isRestore = false
+            lock.lock()
+            if pendingStaticFlash {
+                pendingStaticFlash = false
+                pendingStaticRestore = true
+                isFlash = true
+            } else if pendingStaticRestore {
+                pendingStaticRestore = false
+                isRestore = true
+            }
+            lock.unlock()
+            let staticAnimation = isStaticAnimationActive(at: now)
+            if isFlash { onLog("小牛投屏：静止\(settings.staticFlashStyle.title)刷新") }
+            let image: CVPixelBuffer?
+            if isFlash {
+                image = makeStaticFlashImage()
+            } else if staticAnimation, let latest {
+                image = animatedImage(latest, at: now)
+            } else {
+                image = latest
+            }
+            guard let image else { return nil }
             let hash = Self.fingerprint(image)
             // 同一张画面不重复编码/发送；但拖动结束刚静止时先补一个 IDR，
             // 尽快清掉上一帧残留的块效应/马赛克，之后每 5 秒保活一次。
-            if hash == lastSentHash, now - lastSentAt < NiuOutput.staticKeepAlive {
+            if !isFlash, !isRestore, hash == lastSentHash, now - lastSentAt < NiuOutput.staticKeepAlive {
                 if now - lastSentAt < 0.6 || lastSentWasKeyframe {
                     lock.withLock { skippedStatic += 1 }
                     return nil
@@ -474,7 +649,10 @@ final class NiuOutput: @unchecked Sendable {
                     let resolution = settings.resolution
                     encoder = try H264Encoder(width: resolution.width, height: resolution.height,
                                               fps: settings.frameRate.rawValue, bitrate: settings.bitrate,
-                                              profileLevel: kVTProfileLevel_H264_High_AutoLevel) { [weak self] result in
+                                              profileLevel: kVTProfileLevel_H264_High_AutoLevel,
+                                              keyframeInterval: settings.staticFlashStyle.isAnimation
+                                                  ? max(60, Double(settings.gop.rawValue))
+                                                  : Double(settings.gop.rawValue)) { [weak self] result in
                         guard let self else { return }
                         self.lock.withLock { self.encoded = result }
                     }
@@ -484,7 +662,7 @@ final class NiuOutput: @unchecked Sendable {
                 lock.withLock { encoded = nil }
                 try encoder.encode(try fittedImage(image),
                     presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                    forceKeyframe: hash == lastSentHash || now - lastKeyframe >= 1)
+                    forceKeyframe: !staticAnimation && (isFlash || isRestore || hash == lastSentHash || now - lastKeyframe >= Double(settings.gop.rawValue)))
                 encoder.complete()
                 let result = lock.withLock {
                     defer { encoded = nil }
@@ -514,19 +692,128 @@ final class NiuOutput: @unchecked Sendable {
             }
         }
 
-        /// 采样亮度平面，统计相邻帧变化比例；拖动/大范围重绘会明显高于阈值。
-        private func detectMotion(_ image: CVPixelBuffer) -> Bool {
-            guard settings.refreshAfterMotion else {
-                previousSample = nil
-                return false
+        /// 静止动画是否应该运行：必须开启动画style、非主动延迟、且画面已静止达到设定秒数。
+        private func isStaticAnimationActive(at now: Double) -> Bool {
+            guard !settings.activeDelay, settings.staticFlashStyle.isAnimation, settings.staticFlash != .off else { return false }
+            let lastActivity = lock.withLock { lastActivityAt }
+            return now - lastActivity >= Double(settings.staticFlash.rawValue)
+        }
+
+        /// 呼吸光影/水波：以 10 Hz 的相位生成小幅全屏变化，避免大 IDR，同时保持仪表持续刷新。
+        private func animatedImage(_ image: CVPixelBuffer, at now: Double) -> CVPixelBuffer? {
+            let width = settings.resolution.width, height = settings.resolution.height
+            let phaseTime = (now * 10).rounded(.down) / 10
+            if Int(phaseTime * 10) == cachedAnimationPhase, let cachedAnimationFrame { return cachedAnimationFrame }
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+            guard status == kCVReturnSuccess, let buffer else { return nil }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let fitted: CVPixelBuffer
+            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height {
+                fitted = image
+            } else if let scaled = try? fittedImage(image) {
+                fitted = scaled
+            } else { return nil }
+            let source = CIImage(cvPixelBuffer: fitted)
+            let angle = phaseTime.truncatingRemainder(dividingBy: 8) / 8 * 2 * Double.pi
+            let brightness = CGFloat(1.0 + 0.03 * sin(phaseTime * 2 * Double.pi / 5))
+            let rVector = CIVector(x: brightness, y: 0, z: 0, w: 0)
+            let gVector = CIVector(x: 0, y: brightness, z: 0, w: 0)
+            let bVector = CIVector(x: 0, y: 0, z: brightness, w: 0)
+            let aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+            let colorMatrix: [String: Any] = [
+                "inputRVector": rVector, "inputGVector": gVector,
+                "inputBVector": bVector, "inputAVector": aVector
+            ]
+            var output = source.applyingFilter("CIColorMatrix", parameters: colorMatrix)
+            let widthD = Double(width), heightD = Double(height)
+            let minSide = Double(min(width, height))
+            if settings.staticFlashStyle == .water {
+                let waterCenter = CIVector(
+                    x: CGFloat(widthD / 2 + cos(angle) * widthD * 0.28),
+                    y: CGFloat(heightD / 2 + sin(angle) * heightD * 0.22)
+                )
+                let waterParams: [String: Any] = [
+                    kCIInputCenterKey: waterCenter,
+                    kCIInputRadiusKey: minSide * 0.42,
+                    kCIInputScaleKey: 0.018
+                ]
+                output = output.applyingFilter("CIBumpDistortion", parameters: waterParams)
             }
-            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
+            if settings.staticGlow {
+                let center = CIVector(
+                    x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
+                    y: CGFloat(heightD / 2 + sin(angle + .pi) * heightD * 0.25)
+                )
+                let glowParams: [String: Any] = [
+                    "inputCenter": center,
+                    "inputRadius0": 0,
+                    "inputRadius1": minSide * 0.55,
+                    "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.06),
+                    "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+                ]
+                let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
+                if let glow { output = glow.composited(over: output) }
+            }
+            animationCompositor.render(output.cropped(to: bounds), to: buffer, bounds: bounds,
+                                       colorSpace: CGColorSpaceCreateDeviceRGB())
+            cachedAnimationPhase = Int(phaseTime * 10)
+            cachedAnimationFrame = buffer
+            return buffer
+        }
+
+        /// 生成一张全屏黑场/暗场：整屏像素都变化，强制仪表重绘静止区域。
+        private func makeStaticFlashImage() -> CVPixelBuffer? {
+            let width = settings.resolution.width, height = settings.resolution.height
+            var buffer: CVPixelBuffer?
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+            guard status == kCVReturnSuccess, let buffer else { return nil }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let source: CIImage
+            if settings.staticFlashStyle == .dim, let latest, let fitted = try? fittedImage(latest) {
+                source = CIImage(cvPixelBuffer: fitted)
+            } else {
+                source = CIImage(color: CIColor(red: 0, green: 0, blue: 0))
+            }
+            let overlay = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: settings.staticFlashStyle == .dim ? 0.12 : 1.0))
+            compositor.render(overlay.composited(over: source).cropped(to: bounds),
+                              to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            return buffer
+        }
+
+        /// 自适应逐片间隔：按整帧体积分档。大帧多花一点时间发完，避免仪表接收缓冲被突发打爆。
+        private func fragmentDelaySeconds(for frameBytes: Int) -> TimeInterval {
+            guard settings.adaptiveFragmentPacing else {
+                return Double(settings.fragmentDelayMs) / 1000
+            }
+            let kb = Double(frameBytes) / 1024
+            let milliseconds: Double
+            switch kb {
+            case ..<8: milliseconds = 0.5
+            case ..<16: milliseconds = 1
+            case ..<24: milliseconds = 2
+            case ..<32: milliseconds = 4
+            default: milliseconds = 6
+            }
+            // 用户设置的固定间隔作为下限，避免自适应把间隔降到 0。
+            return max(Double(settings.fragmentDelayMs), milliseconds) / 1000
+        }
+
+        /// 采样亮度平面，统计相邻帧变化比例；拖动/大范围重绘会明显高于阈值。
+        private func motionRatio(_ image: CVPixelBuffer) -> Double {
+            guard settings.refreshAfterMotion || settings.staticFlash != .off else {
+                previousSample = nil
+                return 0
+            }
+            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return 0 }
             defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-            guard let base = CVPixelBufferGetBaseAddress(image) else { return false }
+            guard let base = CVPixelBufferGetBaseAddress(image) else { return 0 }
             let width = CVPixelBufferGetWidth(image)
             let height = CVPixelBufferGetHeight(image)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(image)
-            guard width > 0, height > 0, bytesPerRow > 0 else { return false }
+            guard width > 0, height > 0, bytesPerRow > 0 else { return 0 }
             let bytesPerPixel = max(1, bytesPerRow / width)
             let columns = 40, rows = 30
             let columnStep = max(1, width / columns)
@@ -542,17 +829,20 @@ final class NiuOutput: @unchecked Sendable {
             }
             let previous = previousSample
             previousSample = sample
-            guard let previous, previous.count == sample.count else { return false }
+            guard let previous, previous.count == sample.count else { return 0 }
             var changed = 0
             for index in 0..<sample.count where abs(Int(sample[index]) - Int(previous[index])) > 12 {
                 changed += 1
             }
-            return Double(changed) / Double(sample.count) > 0.08
+            return Double(changed) / Double(sample.count)
         }
 
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
             let width = settings.resolution.width, height = settings.resolution.height
-            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+            let overlay = bmsOverlay
+            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height, overlay == nil {
+                return image
+            }
             var buffer: CVPixelBuffer?
             let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
                                              [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
@@ -566,8 +856,12 @@ final class NiuOutput: @unchecked Sendable {
                 translationX: (CGFloat(width) - scaled.extent.width) / 2,
                 y: (CGFloat(height) - scaled.extent.height) / 2))
             let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-            compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
-                              to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            var canvas = positioned.composited(over: CIImage(color: .black)).cropped(to: bounds)
+            if let overlay {
+                canvas = BMSVideoCompositor.composite(overlay, configuration: bmsConfiguration,
+                                                      over: canvas, in: bounds)
+            }
+            compositor.render(canvas, to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
             return buffer
         }
 
@@ -639,6 +933,8 @@ final class NiuOutput: @unchecked Sendable {
             requestKeyframeThrottled(force: !quiet)
             queue.async { [self] in
                 guard active else { return }
+                lock.withLock { delayGeneration &+= 1; delayPending = 0; pendingStaticFlash = false; pendingStaticRestore = false }
+                cachedAnimationPhase = -1; cachedAnimationFrame = nil
                 encoder?.invalidate()
                 encoder = nil
                 if resetSource {
@@ -666,6 +962,8 @@ final class NiuOutput: @unchecked Sendable {
             requestKeyframeThrottled(force: true)
             queue.async { [self] in
                 guard active else { return }
+                lock.withLock { delayGeneration &+= 1; delayPending = 0; pendingStaticFlash = false; pendingStaticRestore = false }
+                cachedAnimationPhase = -1; cachedAnimationFrame = nil
                 encoder?.invalidate()
                 encoder = nil
                 lastKeyframe = -.infinity
@@ -726,11 +1024,19 @@ enum NiuResolution: Int, CaseIterable, Sendable {
     case w800 = 800
     case w720 = 720
     case w640 = 640
+    /// 小牛 U3 Pro 4.3 寸：CarPlay 要求短边至少 320，选 568×320 让仪表缩放。
+    case u3pro = 568
 
     var width: Int { rawValue }
-    /// 5:3 画面，和仪表 800×480 一致。
-    var height: Int { rawValue * 3 / 5 }
-    var title: String { "\(width)×\(height)" }
+    var height: Int {
+        switch self {
+        case .u3pro: 320
+        default: rawValue * 3 / 5
+        }
+    }
+    var title: String {
+        self == .u3pro ? "568×320（4.3 寸 U3 Pro）" : "\(width)×\(height)"
+    }
 }
 
 enum NiuQuality: Int, CaseIterable, Sendable {
@@ -784,6 +1090,48 @@ enum NiuBitrate: Int, CaseIterable, Sendable {
     var bitsPerSecond: Int? { self == .auto ? nil : rawValue * 1_000_000 }
 }
 
+/// 自然关键帧间隔。1 秒恢复最快但关键帧最频繁；2–3 秒减少大帧突发。
+enum NiuGOP: Int, CaseIterable, Sendable {
+    case seconds1 = 1
+    case seconds2 = 2
+    case seconds3 = 3
+    case seconds5 = 5
+
+    var title: String { "\(rawValue) 秒" }
+}
+
+/// 静止画面黑场/暗场刷新：用一次全屏变化强制仪表重绘静止区域。
+enum NiuStaticFlash: Int, CaseIterable, Sendable {
+    case off = 0
+    case seconds5 = 5
+    case seconds8 = 8
+    case seconds10 = 10
+    case seconds15 = 15
+    case seconds20 = 20
+    case seconds25 = 25
+    case seconds30 = 30
+
+    var title: String { self == .off ? CWL("关闭") : "\(rawValue) 秒" }
+}
+
+enum NiuStaticFlashStyle: Int, CaseIterable, Sendable {
+    case dim = 0
+    case black = 1
+    case breathe = 2
+    case water = 3
+
+    var title: String {
+        switch self {
+        case .dim: CWL("暗场（更柔和）")
+        case .black: CWL("黑场（更彻底）")
+        case .breathe: CWL("呼吸光影（推荐）")
+        case .water: CWL("水波光影")
+        }
+    }
+
+    var isAnimation: Bool { self == .breathe || self == .water }
+}
+
 /// 可选：每隔一段时间自动做一次“内部刷新”（新 IDR + 编码器重建，不重连 TCP）。
 enum NiuAutoRefresh: Int, CaseIterable, Sendable {
     case off = 0
@@ -828,9 +1176,23 @@ struct NiuVideoSettings: Equatable {
     var sourceFrameRate: NiuSourceFrameRate = .fps60
     /// true = 每个 4096 字节分片单独 write 并间隔；false = 整帧一次 write。
     var fragmentedWrite = true
-    /// 逐片发送时每个分片后的间隔（毫秒）。
+    /// 逐片发送时每个分片后的间隔（毫秒）；自适应开启时作为下限。
     var fragmentDelayMs = 1
+    /// 按帧体积自动调整分片间隔：大帧慢发、小帧快发。
+    var adaptiveFragmentPacing = true
+    /// 自然关键帧间隔。
+    var gop: NiuGOP = .seconds2
+    /// 链路卡顿/Wi-Fi 变弱时自动重连 TCP。
+    var autoReconnectOnStall = true
+    /// 主动延迟：先把 CarPlay 源帧缓存 N 秒再解码/发送。
+    var activeDelay = false
+    var delaySeconds: Double = 0.5
     var autoRefresh: NiuAutoRefresh = .ms3000
+    /// 静止画面每隔 N 秒插入一次黑场/暗场，强制仪表重绘。
+    var staticFlash: NiuStaticFlash = .seconds15
+    var staticFlashStyle: NiuStaticFlashStyle = .breathe
+    /// 呼吸光影里的移动光圈（用户说的“白圈”）；关闭后仍保留整屏亮度呼吸。
+    var staticGlow = true
     /// 拖动/大幅变化结束后立即做一次内部刷新。
     var refreshAfterMotion = true
 
@@ -841,6 +1203,15 @@ struct NiuVideoSettings: Equatable {
     private static let sourceFrameRateKey = "niuVideo.sourceFrameRate"
     private static let fragmentedWriteKey = "niuVideo.fragmentedWrite"
     private static let fragmentDelayKey = "niuVideo.fragmentDelay"
+    private static let adaptivePacingKey = "niuVideo.adaptivePacing"
+    private static let gopKey = "niuVideo.gop"
+    private static let autoReconnectKey = "niuVideo.autoReconnectOnStall"
+    private static let activeDelayKey = "niuVideo.activeDelay"
+    private static let delaySecondsKey = "niuVideo.delaySeconds"
+    private static let staticFlashKey = "niuVideo.staticFlash"
+    private static let staticFlashStyleKey = "niuVideo.staticFlashStyle"
+    private static let staticGlowKey = "niuVideo.staticGlow"
+    private static let animationDefaultsKey = "niuVideo.animationDefaults.1_5_43"
     private static let autoRefreshMillisecondsKey = "niuVideo.autoRefreshMs"
     private static let legacyAutoRefreshKey = "niuVideo.autoRefresh"
     private static let refreshAfterMotionKey = "niuVideo.refreshAfterMotion"
@@ -871,8 +1242,37 @@ struct NiuVideoSettings: Equatable {
         if defaults.object(forKey: fragmentDelayKey) != nil {
             settings.fragmentDelayMs = max(0, defaults.integer(forKey: fragmentDelayKey))
         }
+        if defaults.object(forKey: adaptivePacingKey) != nil {
+            settings.adaptiveFragmentPacing = defaults.bool(forKey: adaptivePacingKey)
+        }
+        if defaults.object(forKey: gopKey) != nil,
+           let gop = NiuGOP(rawValue: defaults.integer(forKey: gopKey)) { settings.gop = gop }
+        if defaults.object(forKey: autoReconnectKey) != nil {
+            settings.autoReconnectOnStall = defaults.bool(forKey: autoReconnectKey)
+        }
+        if defaults.object(forKey: activeDelayKey) != nil {
+            settings.activeDelay = defaults.bool(forKey: activeDelayKey)
+        }
+        if defaults.object(forKey: delaySecondsKey) != nil {
+            settings.delaySeconds = min(2.0, max(0.1, defaults.double(forKey: delaySecondsKey)))
+        }
         if defaults.object(forKey: refreshAfterMotionKey) != nil {
             settings.refreshAfterMotion = defaults.bool(forKey: refreshAfterMotionKey)
+        }
+        if defaults.object(forKey: staticFlashKey) != nil,
+           let flash = NiuStaticFlash(rawValue: defaults.integer(forKey: staticFlashKey)) { settings.staticFlash = flash }
+        if defaults.object(forKey: staticFlashStyleKey) != nil,
+           let style = NiuStaticFlashStyle(rawValue: defaults.integer(forKey: staticFlashStyleKey)) { settings.staticFlashStyle = style }
+        if defaults.object(forKey: staticGlowKey) != nil {
+            settings.staticGlow = defaults.bool(forKey: staticGlowKey)
+        }
+        // 1.5.43 首次启动把旧的黑场/暗场默认切换为呼吸光影；之后尊重用户选择。
+        if !defaults.bool(forKey: animationDefaultsKey) {
+            if settings.staticFlashStyle == .black || settings.staticFlashStyle == .dim {
+                settings.staticFlashStyle = .breathe
+                settings.save(defaults: defaults)
+            }
+            defaults.set(true, forKey: animationDefaultsKey)
         }
         if defaults.object(forKey: autoRefreshMillisecondsKey) != nil,
            let refresh = NiuAutoRefresh(rawValue: defaults.integer(forKey: autoRefreshMillisecondsKey)) {
@@ -893,6 +1293,14 @@ struct NiuVideoSettings: Equatable {
         defaults.set(sourceFrameRate.rawValue, forKey: Self.sourceFrameRateKey)
         defaults.set(fragmentedWrite, forKey: Self.fragmentedWriteKey)
         defaults.set(fragmentDelayMs, forKey: Self.fragmentDelayKey)
+        defaults.set(adaptiveFragmentPacing, forKey: Self.adaptivePacingKey)
+        defaults.set(gop.rawValue, forKey: Self.gopKey)
+        defaults.set(autoReconnectOnStall, forKey: Self.autoReconnectKey)
+        defaults.set(activeDelay, forKey: Self.activeDelayKey)
+        defaults.set(delaySeconds, forKey: Self.delaySecondsKey)
+        defaults.set(staticFlash.rawValue, forKey: Self.staticFlashKey)
+        defaults.set(staticFlashStyle.rawValue, forKey: Self.staticFlashStyleKey)
+        defaults.set(staticGlow, forKey: Self.staticGlowKey)
         defaults.set(autoRefresh.rawValue, forKey: Self.autoRefreshMillisecondsKey)
         defaults.set(refreshAfterMotion, forKey: Self.refreshAfterMotionKey)
         defaults.removeObject(forKey: Self.legacyAutoRefreshKey)

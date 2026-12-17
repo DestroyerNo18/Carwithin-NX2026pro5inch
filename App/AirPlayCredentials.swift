@@ -25,6 +25,18 @@ enum WiFiCredentials {
          kSecAttrService as String: "local.tds.carkit.wifi",
          kSecAttrAccount as String: ssid]
     }
+    /// 枚举 CarWithin 自己保存过的 Wi-Fi SSID（用于重装后恢复预设；不是系统保存的网络）。
+    static func ssids() -> [String] {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "local.tds.carkit.wifi",
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else { return [] }
+        return items.compactMap { $0[kSecAttrAccount as String] as? String }.filter { !$0.isEmpty }
+    }
+
     static func password(for ssid: String) throws -> String? {
         guard !ssid.isEmpty else { return nil }
         temporaryLock.lock()
