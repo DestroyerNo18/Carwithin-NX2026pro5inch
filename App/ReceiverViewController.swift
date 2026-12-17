@@ -343,8 +343,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let niuAdaptivePacingSwitch = UISwitch()
     private let niuActiveDelaySwitch = UISwitch()
     private let niuWeakReconnectSwitch = UISwitch()
-    private let niuStaticGlowSwitch = UISwitch()
-    private var firstLaunchNoticeShowing = false
     private let niuStatus = StatusLabel()
     private func updateNiuStatus(_ message: String) {
         niuStatus.text = message; niuCardStatus.text = message
@@ -797,11 +795,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !presentFirstLaunchNoticeIfNeeded() {
-            promptForLocationKeepAliveIfNeeded()
-            if locationKeepAliveSwitch.isOn, locationManager.authorizationStatus == .authorizedAlways {
-                startLocationKeepAlive()
-            }
+        promptForLocationKeepAliveIfNeeded()
+        if locationKeepAliveSwitch.isOn, locationManager.authorizationStatus == .authorizedAlways {
+            startLocationKeepAlive()
         }
         if !running { modeChanged() }
         runPendingProjectionCommand()
@@ -1666,41 +1662,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
-    /// 首次启动必读：兼容车型、始终定位、白圈刷新解释。
-    @discardableResult
-    private func presentFirstLaunchNoticeIfNeeded() -> Bool {
-        let key = "firstLaunchNotice.v1_5_44"
-        guard !UserDefaults.standard.bool(forKey: key) else { return false }
-        if firstLaunchNoticeShowing { return true }
-        guard presentedViewController == nil else { return true }
-        firstLaunchNoticeShowing = true
-        let alert = UIAlertController(
-            title: CWL("使用前必读"),
-            message: CWL("1. 本版本默认参数经几十名车友长时间压力测试：NX / NXT 5 寸稳定，几乎不卡屏、花屏、断链；U3 Pro 4.3 寸请在「输出设置 → 分辨率」选择「568×320（4.3 寸 U3 Pro）」试试。\n\n2. 为保证锁屏/切后台不断链，必须开启「始终使用位置信息」，并到 系统设置 → 隐私与安全性 → 定位服务 → CarWithin 确认选择「始终」。\n\n3. 屏幕上的白圈 / 呼吸光影是静止刷新机制，用于消除花屏，可在输出设置关闭白圈或关闭静止黑场间隔；关闭后不保证消除花屏。\n\n4. 骑行中请勿操作手机，注意安全。"),
-            preferredStyle: .alert
-        )
-        let finish: (Bool) -> Void = { [weak self] openSettings in
-            guard let self else { return }
-            self.firstLaunchNoticeShowing = false
-            UserDefaults.standard.set(true, forKey: key)
-            if openSettings, let url = URL(string: UIApplication.openSettingsURLString) {
-                UIApplication.shared.open(url)
-            } else {
-                self.promptForLocationKeepAliveIfNeeded()
-                if self.locationKeepAliveSwitch.isOn, self.locationManager.authorizationStatus == .authorizedAlways {
-                    self.startLocationKeepAlive()
-                }
-            }
-        }
-        alert.addAction(UIAlertAction(title: CWL("去检查定位设置"), style: .default) { _ in finish(true) })
-        alert.addAction(UIAlertAction(title: CWL("知道了"), style: .cancel) { _ in finish(false) })
-        present(alert, animated: true)
-        return true
-    }
-
     private func promptForLocationKeepAliveIfNeeded(force: Bool = false) {
-        guard !firstLaunchNoticeShowing else { return }
-        guard force || UserDefaults.standard.bool(forKey: "firstLaunchNotice.v1_5_44") else { return }
         guard locationKeepAliveSwitch.isOn else { return }
         let status = locationManager.authorizationStatus
         guard status != .authorizedAlways else { return }
@@ -3034,7 +2996,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         niuAdaptivePacingSwitch.isEnabled = value
         niuActiveDelaySwitch.isEnabled = value
         niuWeakReconnectSwitch.isEnabled = value
-        niuStaticGlowSwitch.isEnabled = value
         ninebotVehicleAutoWakeSwitch.isEnabled = value
         zxmotoAddressField.isEnabled = value
         zxmotoPortField.isEnabled = value
@@ -3426,8 +3387,6 @@ extension ReceiverViewController {
         niuActiveDelaySwitch.addTarget(self, action: #selector(niuActiveDelayChanged), for: .valueChanged)
         niuWeakReconnectSwitch.isOn = NiuVideoSettings.load().autoReconnectOnStall
         niuWeakReconnectSwitch.addTarget(self, action: #selector(niuWeakReconnectChanged), for: .valueChanged)
-        niuStaticGlowSwitch.isOn = NiuVideoSettings.load().staticGlow
-        niuStaticGlowSwitch.addTarget(self, action: #selector(niuStaticGlowChanged), for: .valueChanged)
         defaults.register(defaults: [Self.ninebotVehicleAutoWakeKey: true])
         ninebotVehicleAutoWakeSwitch.isOn = defaults.bool(forKey: Self.ninebotVehicleAutoWakeKey)
         ninebotVehicleAutoWakeSwitch.addTarget(self, action: #selector(ninebotVehicleAutoWakeChanged), for: .valueChanged)
@@ -3477,13 +3436,6 @@ extension ReceiverViewController {
                 field.inputAccessoryView = toolbar
             }
         }
-    }
-
-    @objc private func niuStaticGlowChanged() {
-        guard !running else { return }
-        var settings = NiuVideoSettings.load()
-        settings.staticGlow = niuStaticGlowSwitch.isOn
-        settings.save()
     }
 
     @objc private func niuWeakReconnectChanged() {
@@ -4218,7 +4170,7 @@ extension ReceiverViewController {
                 row.checked = { NiuVideoSettings.load().resolution == resolution }
                 return row
             }
-            return [SettingsSection(footer: CWL("默认 800×480 与官方投屏一致。较低分辨率能减轻仪表解码压力，但仪表若不缩放画面，可能不会铺满屏幕。小牛 U3 Pro 4.3 寸请选「568×320（4.3 寸 U3 Pro）」试试（CarPlay 短边最小 320，仪表需支持缩放）。修改后下次启动 CarPlay 生效。"), rows)]
+            return [SettingsSection(footer: CWL("默认 800×480 与官方投屏一致。较低分辨率能减轻仪表解码压力，但仪表若不缩放画面，可能不会铺满屏幕。修改后下次启动 CarPlay 生效。"), rows)]
         }
     }
 
@@ -5213,7 +5165,6 @@ extension ReceiverViewController {
                     .page(CWL("自动刷新画面"), detail: { NiuVideoSettings.load().autoRefresh.title }) { [unowned self] in self.niuAutoRefreshPage() },
                     .page(CWL("静止黑场间隔"), detail: { NiuVideoSettings.load().staticFlash.title }) { [unowned self] in self.niuStaticFlashPage() },
                     .page(CWL("黑场方式"), detail: { NiuVideoSettings.load().staticFlashStyle.title }) { [unowned self] in self.niuStaticFlashStylePage() },
-                    .control(CWL("显示呼吸光圈（白圈）"), icon: ("circle.dotted", .systemTeal), niuStaticGlowSwitch),
                     .control(CWL("大变化后刷新画面"), icon: ("waveform.path.ecg", .systemTeal), niuMotionRefreshSwitch),
                     .action(CWL("刷新画面（不重连）"), icon: ("arrow.clockwise", .systemGreen), detail: { CWL("暂停 1 秒并重建，画面短暂停顿") }) { [unowned self] in
                         self.receiver.refreshNiuVideo()

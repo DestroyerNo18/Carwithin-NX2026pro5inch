@@ -741,21 +741,19 @@ final class NiuOutput: @unchecked Sendable {
                 ]
                 output = output.applyingFilter("CIBumpDistortion", parameters: waterParams)
             }
-            if settings.staticGlow {
-                let center = CIVector(
-                    x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
-                    y: CGFloat(heightD / 2 + sin(angle + .pi) * heightD * 0.25)
-                )
-                let glowParams: [String: Any] = [
-                    "inputCenter": center,
-                    "inputRadius0": 0,
-                    "inputRadius1": minSide * 0.55,
-                    "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.06),
-                    "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
-                ]
-                let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
-                if let glow { output = glow.composited(over: output) }
-            }
+            let center = CIVector(
+                x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
+                y: CGFloat(heightD / 2 + sin(angle + .pi) * heightD * 0.25)
+            )
+            let glowParams: [String: Any] = [
+                "inputCenter": center,
+                "inputRadius0": 0,
+                "inputRadius1": minSide * 0.55,
+                "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.06),
+                "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+            ]
+            let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
+            if let glow { output = glow.composited(over: output) }
             animationCompositor.render(output.cropped(to: bounds), to: buffer, bounds: bounds,
                                        colorSpace: CGColorSpaceCreateDeviceRGB())
             cachedAnimationPhase = Int(phaseTime * 10)
@@ -1024,19 +1022,11 @@ enum NiuResolution: Int, CaseIterable, Sendable {
     case w800 = 800
     case w720 = 720
     case w640 = 640
-    /// 小牛 U3 Pro 4.3 寸：CarPlay 要求短边至少 320，选 568×320 让仪表缩放。
-    case u3pro = 568
 
     var width: Int { rawValue }
-    var height: Int {
-        switch self {
-        case .u3pro: 320
-        default: rawValue * 3 / 5
-        }
-    }
-    var title: String {
-        self == .u3pro ? "568×320（4.3 寸 U3 Pro）" : "\(width)×\(height)"
-    }
+    /// 5:3 画面，和仪表 800×480 一致。
+    var height: Int { rawValue * 3 / 5 }
+    var title: String { "\(width)×\(height)" }
 }
 
 enum NiuQuality: Int, CaseIterable, Sendable {
@@ -1191,8 +1181,6 @@ struct NiuVideoSettings: Equatable {
     /// 静止画面每隔 N 秒插入一次黑场/暗场，强制仪表重绘。
     var staticFlash: NiuStaticFlash = .seconds15
     var staticFlashStyle: NiuStaticFlashStyle = .breathe
-    /// 呼吸光影里的移动光圈（用户说的“白圈”）；关闭后仍保留整屏亮度呼吸。
-    var staticGlow = true
     /// 拖动/大幅变化结束后立即做一次内部刷新。
     var refreshAfterMotion = true
 
@@ -1210,7 +1198,6 @@ struct NiuVideoSettings: Equatable {
     private static let delaySecondsKey = "niuVideo.delaySeconds"
     private static let staticFlashKey = "niuVideo.staticFlash"
     private static let staticFlashStyleKey = "niuVideo.staticFlashStyle"
-    private static let staticGlowKey = "niuVideo.staticGlow"
     private static let animationDefaultsKey = "niuVideo.animationDefaults.1_5_43"
     private static let autoRefreshMillisecondsKey = "niuVideo.autoRefreshMs"
     private static let legacyAutoRefreshKey = "niuVideo.autoRefresh"
@@ -1263,9 +1250,6 @@ struct NiuVideoSettings: Equatable {
            let flash = NiuStaticFlash(rawValue: defaults.integer(forKey: staticFlashKey)) { settings.staticFlash = flash }
         if defaults.object(forKey: staticFlashStyleKey) != nil,
            let style = NiuStaticFlashStyle(rawValue: defaults.integer(forKey: staticFlashStyleKey)) { settings.staticFlashStyle = style }
-        if defaults.object(forKey: staticGlowKey) != nil {
-            settings.staticGlow = defaults.bool(forKey: staticGlowKey)
-        }
         // 1.5.43 首次启动把旧的黑场/暗场默认切换为呼吸光影；之后尊重用户选择。
         if !defaults.bool(forKey: animationDefaultsKey) {
             if settings.staticFlashStyle == .black || settings.staticFlashStyle == .dim {
@@ -1300,7 +1284,6 @@ struct NiuVideoSettings: Equatable {
         defaults.set(delaySeconds, forKey: Self.delaySecondsKey)
         defaults.set(staticFlash.rawValue, forKey: Self.staticFlashKey)
         defaults.set(staticFlashStyle.rawValue, forKey: Self.staticFlashStyleKey)
-        defaults.set(staticGlow, forKey: Self.staticGlowKey)
         defaults.set(autoRefresh.rawValue, forKey: Self.autoRefreshMillisecondsKey)
         defaults.set(refreshAfterMotion, forKey: Self.refreshAfterMotionKey)
         defaults.removeObject(forKey: Self.legacyAutoRefreshKey)
