@@ -112,6 +112,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private static let customVehicleIconKey = "customVehicleButtonPNG"
     private var customVehicleIcon: Data? { UserDefaults.standard.data(forKey: Self.customVehicleIconKey) }
     private var importingVehicleIcon = false
+    private var importingNiuSticker = false
+    private var niuStickerPickerIsMedia = false
     /// 0 = off, 1 = when leaving the app, 2 = as soon as CarPlay shows.
     private let pictureInPictureTiming = ChoiceMenu(items: [CWL("关闭"), CWL("离开 App 时"), CWL("出画面后立即")])
     private var didRequestImmediatePiP = false
@@ -343,6 +345,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let niuAdaptivePacingSwitch = UISwitch()
     private let niuActiveDelaySwitch = UISwitch()
     private let niuWeakReconnectSwitch = UISwitch()
+    private let niuBigFrameGuardSwitch = UISwitch()
     private let niuStatus = StatusLabel()
     private func updateNiuStatus(_ message: String) {
         niuStatus.text = message; niuCardStatus.text = message
@@ -558,6 +561,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var vehiclePresets: [VehiclePresetStore.Entry] = []
     private var vehiclePresetPicker: UIDocumentPickerViewController?
     private var logFolderPicker: UIDocumentPickerViewController?
+    private var niuStickerFilePicker: UIDocumentPickerViewController?
     private var importedVehicle: VehiclePreset? {
         let index = headUnitOutput.selectedSegmentIndex - HeadUnitOutput.menuOrder.count
         return vehiclePresets.indices.contains(index) ? vehiclePresets[index].preset : nil
@@ -2996,6 +3000,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         niuAdaptivePacingSwitch.isEnabled = value
         niuActiveDelaySwitch.isEnabled = value
         niuWeakReconnectSwitch.isEnabled = value
+        niuBigFrameGuardSwitch.isEnabled = value
         ninebotVehicleAutoWakeSwitch.isEnabled = value
         zxmotoAddressField.isEnabled = value
         zxmotoPortField.isEnabled = value
@@ -3387,6 +3392,8 @@ extension ReceiverViewController {
         niuActiveDelaySwitch.addTarget(self, action: #selector(niuActiveDelayChanged), for: .valueChanged)
         niuWeakReconnectSwitch.isOn = NiuVideoSettings.load().autoReconnectOnStall
         niuWeakReconnectSwitch.addTarget(self, action: #selector(niuWeakReconnectChanged), for: .valueChanged)
+        niuBigFrameGuardSwitch.isOn = NiuVideoSettings.load().bigFrameGuardEnabled
+        niuBigFrameGuardSwitch.addTarget(self, action: #selector(niuBigFrameGuardChanged), for: .valueChanged)
         defaults.register(defaults: [Self.ninebotVehicleAutoWakeKey: true])
         ninebotVehicleAutoWakeSwitch.isOn = defaults.bool(forKey: Self.ninebotVehicleAutoWakeKey)
         ninebotVehicleAutoWakeSwitch.addTarget(self, action: #selector(ninebotVehicleAutoWakeChanged), for: .valueChanged)
@@ -3443,6 +3450,14 @@ extension ReceiverViewController {
         var settings = NiuVideoSettings.load()
         settings.autoReconnectOnStall = niuWeakReconnectSwitch.isOn
         settings.save()
+    }
+
+    @objc private func niuBigFrameGuardChanged() {
+        guard !running else { return }
+        var settings = NiuVideoSettings.load()
+        settings.bigFrameGuardEnabled = niuBigFrameGuardSwitch.isOn
+        settings.save()
+        (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
     }
 
     @objc private func niuActiveDelayChanged() {
@@ -4315,11 +4330,182 @@ extension ReceiverViewController {
                     settings.staticFlashStyle = style
                     settings.save()
                     (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    if style == .sticker, NiuStickerStore.metadata() == nil {
+                        self.alert(CWL("请先导入弹跳图案"), CWL("已选择「弹跳图案（自定义）」。请返回输出设置，进入「弹跳图案」导入 PNG 或不超过 5 秒的绿幕视频；未导入前会回退为呼吸光影。"))
+                    }
                 }
                 row.checked = { NiuVideoSettings.load().staticFlashStyle == style }
                 return row
             }
-            return [SettingsSection(footer: CWL("呼吸光影（推荐）：整屏亮度轻微呼吸 + 缓慢移动柔光，用 10 Hz 小 P 帧持续刷新，最不容易触发仪表大帧缓冲；水波光影：在此基础上加轻微涟漪；暗场/黑场：一帧全屏变化。静止时才会触发，行驶中画面变化不会插入。"), rows)]
+            return [SettingsSection(footer: CWL("呼吸光影（推荐）：整屏亮度轻微呼吸 + 缓慢移动柔光，用 10 Hz 小 P 帧持续刷新，最不容易触发仪表大帧缓冲；水波光影：在此基础上加轻微涟漪；弹跳图案（自定义）：把白圈换成自选 PNG/≤5 秒绿幕动画，像 CRT 屏保一样在画面上反弹；暗场/黑场：一帧全屏变化。静止时才会触发，行驶中画面变化不会插入。"), rows)]
+        }
+    }
+
+    /// 自定义弹跳图案：导入 PNG / 绿幕视频，调整大小与反弹速度。
+    fileprivate func niuStickerPage() -> SettingsPageController {
+        page(CWL("弹跳图案")) { [unowned self] in
+            var previewRows: [SettingsRow] = []
+            let metadata = NiuStickerStore.metadata()
+            if let metadata, let sticker = NiuStickerStore.load(), let first = sticker.frames.first {
+                let thumbnail = UIImageView(image: UIImage(cgImage: first))
+                thumbnail.contentMode = .scaleAspectFit
+                thumbnail.backgroundColor = .secondarySystemBackground
+                thumbnail.layer.cornerRadius = 8
+                thumbnail.clipsToBounds = true
+                thumbnail.widthAnchor.constraint(equalToConstant: 84).isActive = true
+                thumbnail.heightAnchor.constraint(equalToConstant: 84).isActive = true
+                let label = UILabel()
+                label.text = metadata.summary + " · " + sticker.sourceName
+                label.font = .preferredFont(forTextStyle: .body)
+                label.numberOfLines = 0
+                let row = UIStackView(arrangedSubviews: [thumbnail, label])
+                row.spacing = 12
+                row.alignment = .center
+                previewRows.append(.view(row))
+            } else {
+                previewRows.append(.info(CWL("当前素材"), CWL("尚未导入")))
+            }
+            if importingNiuSticker {
+                previewRows.append(.info(CWL("状态"), CWL("正在处理素材，请稍候…")))
+            }
+            let previewSection = SettingsSection(CWL("当前图案"), footer: CWL("素材只保存在本机。视频和不透明图片会自动抠除绿幕并裁掉透明边缘；带透明通道的 PNG 保留原透明。修改后需重新启动 CarPlay 生效。"), previewRows)
+
+            var importRows: [SettingsRow] = []
+            if running {
+                importRows.append(.info(CWL("状态"), CWL("停止 CarPlay 后可更换图案")))
+            } else if importingNiuSticker {
+                importRows.append(.info(CWL("状态"), CWL("正在处理素材…")))
+            } else {
+                importRows.append(.action(CWL("从照片选择图片或视频"), icon: ("photo.on.rectangle", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerMedia()
+                })
+                importRows.append(.action(CWL("从“文件”导入 PNG / 视频"), icon: ("folder", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerFile()
+                })
+                if metadata != nil {
+                    importRows.append(.action(CWL("删除已导入图案"), icon: ("trash", .systemRed), destructive: true) { [unowned self] in
+                        guard !self.running else { return }
+                        NiuStickerStore.delete()
+                        self.log("小牛投屏：已删除弹跳图案")
+                        self.reloadVisibleSettings()
+                    })
+                }
+            }
+            let importSection = SettingsSection(CWL("导入素材"), footer: CWL("支持 PNG 图片或不超过 5 秒的视频（例如绿幕素材；视频按 10 FPS 抽帧，最多 50 帧）。视频、未带透明通道的图片会自动抠除绿色背景并裁边；带透明通道的 PNG 保留透明。"), importRows)
+
+            let animationSection = SettingsSection(CWL("弹跳动画"), footer: CWL("画面静止达到「静止黑场间隔」后，图案会像老式 CRT 屏保一样在屏幕四周反弹，并以 10 Hz 小变化刷新仪表。大小按输出画面短边占比计算；速度按 800×480 画面标定。把「黑场方式」选为「弹跳图案（自定义）」后生效；成功导入后会自动切换。"), [
+                .page(CWL("图案大小"), icon: ("arrow.up.left.and.arrow.down.right", .systemPurple), detail: { "\(NiuVideoSettings.load().staticStickerSize.rawValue)%（短边）" }) { [unowned self] in
+                    self.niuStickerSizePage()
+                },
+                .page(CWL("反弹速度"), icon: ("speedometer", .systemOrange), detail: { NiuVideoSettings.load().staticStickerSpeed.title }) { [unowned self] in
+                    self.niuStickerSpeedPage()
+                }
+            ])
+            return [previewSection, importSection, animationSection]
+        }
+    }
+
+    fileprivate func niuStickerSizePage() -> SettingsPageController {
+        page(CWL("图案大小")) { [unowned self] in
+            let rows = NiuStickerSize.allCases.map { size in
+                var row = SettingsRow.action(size.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.staticStickerSize = size
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().staticStickerSize == size }
+                return row
+            }
+            return [SettingsSection(footer: CWL("图案最大边占输出画面短边的百分比。800×480 下 30% 约为 144 px 高；按图案原始宽高比缩放。修改后下次启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuStickerSpeedPage() -> SettingsPageController {
+        page(CWL("反弹速度")) { [unowned self] in
+            let rows = NiuStickerSpeed.allCases.map { speed in
+                var row = SettingsRow.action(speed.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.staticStickerSpeed = speed
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().staticStickerSpeed == speed }
+                return row
+            }
+            return [SettingsSection(footer: CWL("反弹速度按 800×480 输出画面标定（像素/秒），低分辨率会按短边比例缩放。速度越快，P 帧变化区域移动越快；一般 60–100 像素/秒比较像 CRT 屏保。修改后下次启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuBigFrameGuardPage() -> SettingsPageController {
+        page(CWL("大帧动态压缩")) { [unowned self] in
+            [
+                SettingsSection(CWL("大帧动态压缩"), footer: CWL("开启后，单帧编码体积超过「触发阈值」时，会丢弃这次编码，临时降低码率并强制重新编码当前画面，目标是压到「压缩后目标」以下；后续 P 帧继续引用新的 IDR。最多按设置次数重试，场景安静几秒后临时码率会逐步恢复。只对超标帧生效，其他默认参数不变。修改后重新启动 CarPlay 生效。"), [
+                    .control(CWL("启用大帧动态压缩"), icon: ("arrow.down.right.and.arrow.up.left", .systemGreen), niuBigFrameGuardSwitch)
+                ]),
+                SettingsSection(CWL("参数"), footer: CWL("默认：开，触发 128 KB，目标 60 KB，最多 2 次。触发阈值可选 32–256 KB，目标可选 24–256 KB 且不大于触发阈值。阈值越大越流畅但越可能触发仪表缓冲；目标越小越不容易花屏但重编码次数和画面模糊风险增加。可按手机性能与地图负载分别调整。"), [
+                    .page(CWL("触发阈值"), icon: ("arrow.up.to.line", .systemOrange), detail: { NiuVideoSettings.load().bigFrameTrigger.title }) { [unowned self] in self.niuBigFrameTriggerPage() },
+                    .page(CWL("压缩后目标"), icon: ("arrow.down.to.line", .systemTeal), detail: { NiuVideoSettings.load().bigFrameTarget.title }) { [unowned self] in self.niuBigFrameTargetPage() },
+                    .page(CWL("最大重编码次数"), detail: { NiuVideoSettings.load().bigFrameRetries.title }) { [unowned self] in self.niuBigFrameRetriesPage() }
+                ])
+            ]
+        }
+    }
+
+    fileprivate func niuBigFrameTriggerPage() -> SettingsPageController {
+        page(CWL("触发阈值")) { [unowned self] in
+            let rows = NiuBigFrameTrigger.allCases.map { trigger in
+                var row = SettingsRow.action(trigger.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.bigFrameTrigger = trigger
+                    if settings.bigFrameTarget.rawValue > trigger.rawValue {
+                        settings.bigFrameTarget = NiuBigFrameTarget.allowed(upTo: trigger).last ?? .kb24
+                    }
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().bigFrameTrigger == trigger }
+                return row
+            }
+            return [SettingsSection(footer: CWL("单帧编码结果超过该值就触发重编码，可选 32–256 KB，默认 128 KB；若把阈值改小，大于新阈值的压缩目标会自动下调到允许的最大值。修改后重新启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuBigFrameTargetPage() -> SettingsPageController {
+        page(CWL("压缩后目标")) { [unowned self] in
+            let current = NiuVideoSettings.load()
+            let rows = NiuBigFrameTarget.allowed(upTo: current.bigFrameTrigger).map { target in
+                var row = SettingsRow.action(target.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.bigFrameTarget = target
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().bigFrameTarget == target }
+                return row
+            }
+            return [SettingsSection(footer: CWL("重编码目标是压到该值以下；当前触发阈值为 {1} KB，所以只显示不超过它的目标。目标越小越不容易触发仪表缓冲，但重编码次数可能增加、画面更容易发糊。修改后重新启动 CarPlay 生效。", [String(current.bigFrameTrigger.rawValue)]), rows)]
+        }
+    }
+
+    fileprivate func niuBigFrameRetriesPage() -> SettingsPageController {
+        page(CWL("最大重编码次数")) { [unowned self] in
+            let rows = NiuBigFrameRetries.allCases.map { retries in
+                var row = SettingsRow.action(retries.title) { [unowned self] in
+                    guard !self.running else { return }
+                    var settings = NiuVideoSettings.load()
+                    settings.bigFrameRetries = retries
+                    settings.save()
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                }
+                row.checked = { NiuVideoSettings.load().bigFrameRetries == retries }
+                return row
+            }
+            return [SettingsSection(footer: CWL("每张超标帧最多用新编码器重编码几次；2 次比 1 次更可能压到目标，但大场景下会更耗 CPU、更容易发热。修改后重新启动 CarPlay 生效。"), rows)]
         }
     }
 
@@ -4653,6 +4839,120 @@ extension ReceiverViewController {
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = self
         (settingsNavigation ?? self).present(picker, animated: true)
+    }
+
+    private func pickNiuStickerMedia() {
+        guard !running, !importingNiuSticker else { return }
+        niuStickerPickerIsMedia = true
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .any(of: [.images, .videos])
+        configuration.selectionLimit = 1
+        configuration.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        (settingsNavigation ?? self).present(picker, animated: true)
+    }
+
+    private func pickNiuStickerFile() {
+        guard !running, !importingNiuSticker else { return }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image, .movie], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        niuStickerFilePicker = picker
+        (settingsNavigation ?? self).present(picker, animated: true)
+    }
+
+    private func importNiuStickerImage(data: Data, name: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result {
+                let sticker = try NiuStickerImporter.image(data: data, name: name)
+                try NiuStickerStore.save(sticker)
+                return sticker
+            }
+            DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
+        }
+    }
+
+    private func importNiuStickerVideo(url: URL, name: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result {
+                let sticker = try NiuStickerImporter.video(url: url, name: name)
+                try NiuStickerStore.save(sticker)
+                return sticker
+            }
+            DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
+        }
+    }
+
+    private func finishNiuStickerImport(_ result: Result<NiuCustomSticker, Error>) {
+        importingNiuSticker = false
+        (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+        switch result {
+        case .success(let sticker):
+            var settings = NiuVideoSettings.load()
+            settings.staticFlashStyle = .sticker
+            settings.save()
+            log("小牛投屏：已导入弹跳图案（\(sticker.summary)）")
+            alert(CWL("弹跳图案已导入"), CWL("已生成 \(sticker.summary)，并已把「黑场方式」切换为「弹跳图案（自定义）」。可在本页继续调整图案大小/反弹速度，重新启动 CarPlay 后生效。"))
+        case .failure(let error):
+            alert(CWL("无法导入图案"), error.localizedDescription)
+        }
+        reloadVisibleSettings()
+    }
+
+    private func importNiuSticker(from provider: NSItemProvider) {
+        importingNiuSticker = true
+        reloadVisibleSettings()
+        let movieType = provider.registeredTypeIdentifiers.first { identifier in
+            guard let type = UTType(identifier) else { return false }
+            return type.conforms(to: .movie) || type.conforms(to: .video)
+        }
+        if let movieType {
+            provider.loadFileRepresentation(forTypeIdentifier: movieType) { [weak self] url, error in
+                guard let url else {
+                    DispatchQueue.main.async {
+                        self?.finishNiuStickerImport(.failure(error ?? NiuStickerImportError.unreadableVideo))
+                    }
+                    return
+                }
+                let name = url.lastPathComponent
+                let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension
+                let temporary = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("NiuSticker-\(UUID().uuidString).\(ext)")
+                do {
+                    try FileManager.default.copyItem(at: url, to: temporary)
+                } catch {
+                    DispatchQueue.main.async { self?.finishNiuStickerImport(.failure(error)) }
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let result = Result {
+                        let sticker = try NiuStickerImporter.video(url: temporary, name: name)
+                        try NiuStickerStore.save(sticker)
+                        return sticker
+                    }
+                    try? FileManager.default.removeItem(at: temporary)
+                    DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
+                }
+            }
+            return
+        }
+        let imageType = provider.registeredTypeIdentifiers.first { identifier in
+            UTType(identifier)?.conforms(to: .image) == true
+        } ?? UTType.image.identifier
+        guard provider.hasItemConformingToTypeIdentifier(imageType) else {
+            finishNiuStickerImport(.failure(NiuStickerImportError.unsupportedImage))
+            return
+        }
+        provider.loadDataRepresentation(forTypeIdentifier: imageType) { [weak self] data, error in
+            guard let data else {
+                DispatchQueue.main.async {
+                    self?.finishNiuStickerImport(.failure(error ?? NiuStickerImportError.unsupportedImage))
+                }
+                return
+            }
+            self?.importNiuStickerImage(data: data, name: CWL("照片"))
+        }
     }
 
     private static func vehicleIconPNG(at url: URL) -> Data? {
@@ -5165,6 +5465,13 @@ extension ReceiverViewController {
                     .page(CWL("自动刷新画面"), detail: { NiuVideoSettings.load().autoRefresh.title }) { [unowned self] in self.niuAutoRefreshPage() },
                     .page(CWL("静止黑场间隔"), detail: { NiuVideoSettings.load().staticFlash.title }) { [unowned self] in self.niuStaticFlashPage() },
                     .page(CWL("黑场方式"), detail: { NiuVideoSettings.load().staticFlashStyle.title }) { [unowned self] in self.niuStaticFlashStylePage() },
+                    .page(CWL("弹跳图案"), icon: ("figure.walk.motion", .systemPink), detail: { NiuStickerStore.summary }) { [unowned self] in self.niuStickerPage() },
+                    .page(CWL("大帧动态压缩"), icon: ("arrow.down.right.and.arrow.up.left", .systemGreen), detail: {
+                        let current = NiuVideoSettings.load()
+                        return current.bigFrameGuardEnabled
+                            ? "\(CWL("开")) · \(current.bigFrameTrigger.rawValue)→\(current.bigFrameTarget.rawValue) KB"
+                            : CWL("关")
+                    }) { [unowned self] in self.niuBigFrameGuardPage() },
                     .control(CWL("大变化后刷新画面"), icon: ("waveform.path.ecg", .systemTeal), niuMotionRefreshSwitch),
                     .action(CWL("刷新画面（不重连）"), icon: ("arrow.clockwise", .systemGreen), detail: { CWL("暂停 1 秒并重建，画面短暂停顿") }) { [unowned self] in
                         self.receiver.refreshNiuVideo()
@@ -5861,6 +6168,23 @@ extension ReceiverViewController: UIDocumentPickerDelegate {
             }
             return
         }
+        if controller === niuStickerFilePicker {
+            niuStickerFilePicker = nil
+            guard let url = urls.first, !running else { return }
+            importingNiuSticker = true
+            reloadVisibleSettings()
+            let name = url.lastPathComponent
+            let type = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType
+                ?? UTType(filenameExtension: url.pathExtension)
+            if let type, type.conforms(to: .movie) || type.conforms(to: .video) {
+                importNiuStickerVideo(url: url, name: name)
+            } else if let data = try? Data(contentsOf: url) {
+                importNiuStickerImage(data: data, name: name)
+            } else {
+                finishNiuStickerImport(.failure(NiuStickerImportError.unsupportedImage))
+            }
+            return
+        }
         guard let url = urls.first, !running else { return }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -5901,6 +6225,17 @@ extension ReceiverViewController: UIAdaptivePresentationControllerDelegate {
 
 extension ReceiverViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        if niuStickerPickerIsMedia {
+            niuStickerPickerIsMedia = false
+            guard let provider = results.first?.itemProvider else {
+                picker.dismiss(animated: true)
+                return
+            }
+            picker.dismiss(animated: true) { [weak self] in
+                self?.importNiuSticker(from: provider)
+            }
+            return
+        }
         guard let provider = results.first?.itemProvider else {
             picker.dismiss(animated: true)
             return

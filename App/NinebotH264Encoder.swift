@@ -206,6 +206,19 @@ final class H264Encoder {
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
     }
 
+    /// 大帧保护结束后逐步恢复目标码率；不重建 session，也不强制新 IDR。
+    /// 部分设备/系统若不支持在线修改，返回 false，调用方保持当前码率直到下次重建。
+    @discardableResult
+    func updateBitrate(_ bitrate: Int) -> Bool {
+        guard let session else { return false }
+        let byteLimit = max(1, bitrate * 3 / 2 / 8)
+        let average = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                           value: bitrate as CFNumber)
+        let limits = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
+                                          value: [byteLimit, 1] as CFArray)
+        return average == noErr && limits == noErr
+    }
+
     func invalidate() {
         guard let session else { return }
         VTCompressionSessionInvalidate(session)

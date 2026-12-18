@@ -97,6 +97,7 @@ final class NiuOutput: @unchecked Sendable {
         private var resyncPending = false
         private var lastKeyframeRequest = -Double.infinity
         private var keyframeRequests = 0
+        private var bigFrameGuardEvents = 0
         private var refreshing = false
         private var pausedUntil = 0.0
         private var lastAutoRefresh = ProcessInfo.processInfo.systemUptime
@@ -119,6 +120,12 @@ final class NiuOutput: @unchecked Sendable {
         private var cachedAnimationPhase = -1
         private var cachedAnimationFrame: CVPixelBuffer?
         private lazy var animationCompositor = CIContext(options: [.cacheIntermediates: false])
+        /// 自定义弹跳图案（仅「弹跳图案（自定义）」风格加载；每会话从本机存储读一次）。
+        private let customSticker: NiuCustomSticker?
+        private var stickerPosition = CGPoint.zero
+        private var stickerVelocity = CGPoint.zero
+        private var stickerLastUpdate = -Double.infinity
+        private var stickerStartedAt = 0.0
 
         private var socket: TailingSocket?
         private var socketGeneration = 0
@@ -132,6 +139,11 @@ final class NiuOutput: @unchecked Sendable {
         private var decoded: CVPixelBuffer?
         private var decodeError: Error?
         private var encoded: Result<H264EncodedFrame, Error>?
+        /// 大帧保护：当前编码器使用的临时码率与最近一次超标/恢复时间。
+        private var activeEncoderBitrate = 0
+        private var lastBigFrameAt = -Double.infinity
+        private var lastBigFrameLogAt = -Double.infinity
+        private var lastBitrateRaiseAt = -Double.infinity
 
         private var lastKeyframe = -Double.infinity
         private var lastCodecFailure = -Double.infinity
@@ -157,6 +169,7 @@ final class NiuOutput: @unchecked Sendable {
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
+            self.customSticker = settings.staticFlashStyle == .sticker ? NiuStickerStore.load() : nil
         }
 
         func start() {
@@ -423,9 +436,9 @@ final class NiuOutput: @unchecked Sendable {
                     lastReport = now
                     let resolution = settings.resolution
                     report("正在投屏 · \(resolution.title) · H.264 · \(settings.frameRate.rawValue) FPS")
-                    let (skipped, requests) = lock.withLock { (skippedStatic, keyframeRequests) }
+                    let (skipped, requests, guards) = lock.withLock { (skippedStatic, keyframeRequests, bigFrameGuardEvents) }
                     let kbps = framesSent > 0 ? (bytesSent * 8 / 1000) / max(1, Int(now - startTime)) : 0
-                    onLog("小牛 H.264：已发送 \(framesSent) 帧、跳过 \(skipped) 张静止画面，平均 \(bytesSent / max(framesSent, 1)) 字节/帧，最大 \(maxFrameBytes / 1024) KB，约 \(kbps) kbps，关键帧请求 \(requests) 次")
+                    onLog("小牛 H.264：已发送 \(framesSent) 帧、跳过 \(skipped) 张静止画面，平均 \(bytesSent / max(framesSent, 1)) 字节/帧，最大 \(maxFrameBytes / 1024) KB，约 \(kbps) kbps，关键帧请求 \(requests) 次，大帧保护 \(guards) 次")
                 }
             }
         }
@@ -646,29 +659,89 @@ final class NiuOutput: @unchecked Sendable {
             do {
                 if encoder == nil {
                     guard now - lastCodecFailure >= 0.5 else { return nil }
-                    let resolution = settings.resolution
-                    encoder = try H264Encoder(width: resolution.width, height: resolution.height,
-                                              fps: settings.frameRate.rawValue, bitrate: settings.bitrate,
-                                              profileLevel: kVTProfileLevel_H264_High_AutoLevel,
-                                              keyframeInterval: settings.staticFlashStyle.isAnimation
-                                                  ? max(60, Double(settings.gop.rawValue))
-                                                  : Double(settings.gop.rawValue)) { [weak self] result in
-                        guard let self else { return }
-                        self.lock.withLock { self.encoded = result }
-                    }
+                    activeEncoderBitrate = settings.bitrate
+                    lastBitrateRaiseAt = -.infinity
+                    encoder = try makeEncoder(bitrate: activeEncoderBitrate)
                     lastKeyframe = -.infinity
                 }
-                guard let encoder else { return nil }
-                lock.withLock { encoded = nil }
-                try encoder.encode(try fittedImage(image),
-                    presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                    forceKeyframe: !staticAnimation && (isFlash || isRestore || hash == lastSentHash || now - lastKeyframe >= Double(settings.gop.rawValue)))
-                encoder.complete()
-                let result = lock.withLock {
-                    defer { encoded = nil }
-                    return encoded
+                guard let currentEncoder = encoder else { return nil }
+                // 只有大帧保护临时降过码率、且场景安静一段时间后，才逐步把目标码率升回用户设置。
+                if settings.bigFrameGuardEnabled, activeEncoderBitrate < settings.bitrate,
+                   now - lastBigFrameAt > 6, now - lastBitrateRaiseAt > 2 {
+                    let target = settings.bitrate
+                    let step = max(250_000, (target - activeEncoderBitrate + 1) / 2)
+                    let candidate = min(target, activeEncoderBitrate + step)
+                    let previous = activeEncoderBitrate
+                    lastBitrateRaiseAt = now
+                    if currentEncoder.updateBitrate(candidate) {
+                        activeEncoderBitrate = candidate
+                        if candidate >= target, previous < target {
+                            onLog("小牛投屏：大帧保护结束，编码码率恢复到 \(target / 1000) kbps")
+                        }
+                    }
                 }
-                guard let frame = try result?.get() else { return nil }
+                let sourceImage = try fittedImage(image)
+                var frame = try encodeOnce(currentEncoder, image: sourceImage, at: now,
+                    forceKeyframe: !staticAnimation && (isFlash || isRestore || hash == lastSentHash || now - lastKeyframe >= Double(settings.gop.rawValue)))
+
+                // 大帧动态压缩：超过触发阈值时作废当前编码结果，降低临时码率并重建编码器，
+                // 把同一张源画面作为新 IDR 重编码；后续 P 帧继续引用这个新 IDR。
+                if settings.bigFrameGuardEnabled, let first = frame {
+                    let triggerBytes = settings.bigFrameTrigger.rawValue * 1024
+                    let targetBytes = min(settings.bigFrameTrigger.rawValue, settings.bigFrameTarget.rawValue) * 1024
+                    if first.data.count > triggerBytes {
+                        let originalBytes = first.data.count
+                        var lastFrame: H264EncodedFrame? = first
+                        var attempts = 0
+                        while attempts < settings.bigFrameRetries.rawValue,
+                              let current = lastFrame, current.data.count > targetBytes {
+                            let ratio = Double(targetBytes) / Double(max(current.data.count, 1))
+                            let scaled = Int((Double(activeEncoderBitrate) * ratio * 0.5).rounded())
+                            let floorBitrate = min(200_000, activeEncoderBitrate)
+                            let nextBitrate = min(activeEncoderBitrate - 1, max(floorBitrate, scaled))
+                            guard nextBitrate >= 1, nextBitrate <= activeEncoderBitrate - 25_000 else { break }
+                            currentEncoder.invalidate()
+                            encoder = nil
+                            do {
+                                let nextEncoder = try makeEncoder(bitrate: nextBitrate)
+                                encoder = nextEncoder
+                                activeEncoderBitrate = nextBitrate
+                                attempts += 1
+                                lastFrame = try encodeOnce(nextEncoder, image: sourceImage, at: now, forceKeyframe: true)
+                            } catch H264EncoderError.frameDropped {
+                                encoder?.invalidate()
+                                encoder = nil
+                                lastFrame = nil
+                                break
+                            } catch {
+                                encoder?.invalidate()
+                                encoder = nil
+                                lock.withLock { encoded = nil }
+                                lastKeyframe = -.infinity
+                                lastSentHash = nil
+                                lastSentWasKeyframe = false
+                                logCodecFailure("编码", error)
+                                return nil
+                            }
+                        }
+                        frame = lastFrame
+                        lock.withLock { bigFrameGuardEvents += 1 }
+                        lastBigFrameAt = now
+                        if let final = frame {
+                            let finalKB = (final.data.count + 1023) / 1024
+                            if now - lastBigFrameLogAt >= 1.5 || final.data.count > targetBytes {
+                                lastBigFrameLogAt = now
+                                onLog("小牛投屏：大帧保护 \((originalBytes + 1023) / 1024) KB → \(finalKB) KB（重编码 \(attempts) 次，临时码率 \(activeEncoderBitrate / 1000) kbps，目标 \(settings.bigFrameTarget.rawValue) KB）")
+                            }
+                        }
+                    }
+                }
+                guard let frame else {
+                    lastKeyframe = -.infinity
+                    lastSentHash = nil
+                    lastSentWasKeyframe = false
+                    return nil
+                }
                 if frame.isKeyframe { lastKeyframe = now }
                 lastSentHash = hash
                 lastSentAt = now
@@ -690,6 +763,33 @@ final class NiuOutput: @unchecked Sendable {
                 logCodecFailure("编码", error)
                 return nil
             }
+        }
+
+        private func makeEncoder(bitrate: Int) throws -> H264Encoder {
+            let resolution = settings.resolution
+            return try H264Encoder(width: resolution.width, height: resolution.height,
+                                   fps: settings.frameRate.rawValue, bitrate: bitrate,
+                                   profileLevel: kVTProfileLevel_H264_High_AutoLevel,
+                                   keyframeInterval: settings.staticFlashStyle.isAnimation
+                                       ? max(60, Double(settings.gop.rawValue))
+                                       : Double(settings.gop.rawValue)) { [weak self] result in
+                guard let self else { return }
+                self.lock.withLock { self.encoded = result }
+            }
+        }
+
+        private func encodeOnce(_ encoder: H264Encoder, image: CVPixelBuffer, at now: Double,
+                                forceKeyframe: Bool) throws -> H264EncodedFrame? {
+            lock.withLock { encoded = nil }
+            try encoder.encode(image,
+                presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
+                forceKeyframe: forceKeyframe)
+            encoder.complete()
+            let result = lock.withLock {
+                defer { encoded = nil }
+                return encoded
+            }
+            return try result?.get()
         }
 
         /// 静止动画是否应该运行：必须开启动画style、非主动延迟、且画面已静止达到设定秒数。
@@ -741,24 +841,81 @@ final class NiuOutput: @unchecked Sendable {
                 ]
                 output = output.applyingFilter("CIBumpDistortion", parameters: waterParams)
             }
-            let center = CIVector(
-                x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
-                y: CGFloat(heightD / 2 + sin(angle + .pi) * heightD * 0.25)
-            )
-            let glowParams: [String: Any] = [
-                "inputCenter": center,
-                "inputRadius0": 0,
-                "inputRadius1": minSide * 0.55,
-                "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.06),
-                "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
-            ]
-            let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
-            if let glow { output = glow.composited(over: output) }
+            let stickerActive = settings.staticFlashStyle == .sticker && customSticker != nil
+            if !stickerActive {
+                let center = CIVector(
+                    x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
+                    y: CGFloat(heightD / 2 + sin(angle + .pi) * heightD * 0.25)
+                )
+                let glowParams: [String: Any] = [
+                    "inputCenter": center,
+                    "inputRadius0": 0,
+                    "inputRadius1": minSide * 0.55,
+                    "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 0.06),
+                    "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+                ]
+                let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
+                if let glow { output = glow.composited(over: output) }
+            }
+            if stickerActive, let sprite = stickerOverlay(at: now, width: width, height: height) {
+                output = sprite.composited(over: output)
+            }
             animationCompositor.render(output.cropped(to: bounds), to: buffer, bounds: bounds,
                                        colorSpace: CGColorSpaceCreateDeviceRGB())
             cachedAnimationPhase = Int(phaseTime * 10)
             cachedAnimationFrame = buffer
             return buffer
+        }
+
+        /// 自定义弹跳图案：和旧式 CRT 屏保一样在屏幕四边反弹，并按导入视频的 10 FPS 播放序列帧。
+        private func stickerOverlay(at now: Double, width: Int, height: Int) -> CIImage? {
+            guard let sticker = customSticker, !sticker.frames.isEmpty else { return nil }
+            let boundsW = CGFloat(width), boundsH = CGFloat(height)
+            let maxSide = min(boundsW, boundsH) * CGFloat(settings.staticStickerSize.rawValue) / 100
+            guard maxSide >= 8 else { return nil }
+            let frame = sticker.frames[Int(max(0, now - stickerStartedAt) * max(1, sticker.framesPerSecond)) % sticker.frames.count]
+            let sourceW = CGFloat(max(1, frame.width)), sourceH = CGFloat(max(1, frame.height))
+            let scale = maxSide / max(sourceW, sourceH)
+            let spriteW = sourceW * scale, spriteH = sourceH * scale
+            let margin: CGFloat = 4
+            let maxX = max(margin, boundsW - spriteW - margin)
+            let maxY = max(margin, boundsH - spriteH - margin)
+            let speed = CGFloat(settings.staticStickerSpeed.rawValue) * boundsH / 480.0
+            if stickerLastUpdate.isInfinite || stickerLastUpdate > now || now - stickerLastUpdate > 0.8 {
+                stickerStartedAt = now
+                stickerPosition = CGPoint(x: min(maxX, max(margin, boundsW * 0.18)),
+                                          y: min(maxY, max(margin, boundsH * 0.20)))
+                let radians = 34.0 * Double.pi / 180.0
+                stickerVelocity = CGPoint(x: speed * CGFloat(cos(radians)),
+                                          y: speed * CGFloat(sin(radians)))
+                stickerLastUpdate = now
+            } else {
+                let dt = min(max(0, now - stickerLastUpdate), 0.25)
+                stickerLastUpdate = now
+                stickerPosition.x += stickerVelocity.x * CGFloat(dt)
+                stickerPosition.y += stickerVelocity.y * CGFloat(dt)
+                if stickerPosition.x <= margin {
+                    stickerPosition.x = margin + (margin - stickerPosition.x)
+                    stickerVelocity.x = abs(stickerVelocity.x)
+                } else if stickerPosition.x >= maxX {
+                    stickerPosition.x = maxX - (stickerPosition.x - maxX)
+                    stickerVelocity.x = -abs(stickerVelocity.x)
+                }
+                if stickerPosition.y <= margin {
+                    stickerPosition.y = margin + (margin - stickerPosition.y)
+                    stickerVelocity.y = abs(stickerVelocity.y)
+                } else if stickerPosition.y >= maxY {
+                    stickerPosition.y = maxY - (stickerPosition.y - maxY)
+                    stickerVelocity.y = -abs(stickerVelocity.y)
+                }
+                stickerPosition.x = min(maxX, max(margin, stickerPosition.x))
+                stickerPosition.y = min(maxY, max(margin, stickerPosition.y))
+            }
+            let sprite = CIImage(cgImage: frame)
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                .transformed(by: CGAffineTransform(translationX: stickerPosition.x,
+                                                   y: boundsH - stickerPosition.y - spriteH))
+            return sprite.cropped(to: CGRect(x: 0, y: 0, width: boundsW, height: boundsH))
         }
 
         /// 生成一张全屏黑场/暗场：整屏像素都变化，强制仪表重绘静止区域。
@@ -1109,6 +1266,7 @@ enum NiuStaticFlashStyle: Int, CaseIterable, Sendable {
     case black = 1
     case breathe = 2
     case water = 3
+    case sticker = 4
 
     var title: String {
         switch self {
@@ -1116,10 +1274,83 @@ enum NiuStaticFlashStyle: Int, CaseIterable, Sendable {
         case .black: CWL("黑场（更彻底）")
         case .breathe: CWL("呼吸光影（推荐）")
         case .water: CWL("水波光影")
+        case .sticker: CWL("弹跳图案（自定义）")
         }
     }
 
-    var isAnimation: Bool { self == .breathe || self == .water }
+    var isAnimation: Bool { self == .breathe || self == .water || self == .sticker }
+}
+
+/// 自定义弹跳图案大小：屏幕短边占比。
+enum NiuStickerSize: Int, CaseIterable, Sendable {
+    case percent10 = 10
+    case percent15 = 15
+    case percent20 = 20
+    case percent25 = 25
+    case percent30 = 30
+    case percent40 = 40
+    case percent50 = 50
+    case percent60 = 60
+    case percent70 = 70
+
+    var title: String { "\(rawValue)%" }
+}
+
+/// 自定义弹跳图案反弹速度（按 800×480 输出像素/秒标定）。
+enum NiuStickerSpeed: Int, CaseIterable, Sendable {
+    case px40 = 40
+    case px60 = 60
+    case px80 = 80
+    case px100 = 100
+    case px140 = 140
+    case px180 = 180
+    case px240 = 240
+    case px320 = 320
+
+    var title: String { "\(rawValue) 像素/秒" }
+}
+
+/// 大帧保护：触发重编码的单帧体积阈值。
+enum NiuBigFrameTrigger: Int, CaseIterable, Sendable {
+    case kb32 = 32
+    case kb48 = 48
+    case kb60 = 60
+    case kb80 = 80
+    case kb96 = 96
+    case kb128 = 128
+    case kb160 = 160
+    case kb192 = 192
+    case kb256 = 256
+
+    var title: String { "\(rawValue) KB" }
+}
+
+/// 大帧保护：重编码后的目标单帧体积（不能大于触发阈值）。
+enum NiuBigFrameTarget: Int, CaseIterable, Sendable {
+    case kb24 = 24
+    case kb32 = 32
+    case kb40 = 40
+    case kb48 = 48
+    case kb60 = 60
+    case kb80 = 80
+    case kb96 = 96
+    case kb128 = 128
+    case kb160 = 160
+    case kb192 = 192
+    case kb256 = 256
+
+    var title: String { "\(rawValue) KB" }
+    static func allowed(upTo trigger: NiuBigFrameTrigger) -> [NiuBigFrameTarget] {
+        allCases.filter { $0.rawValue <= trigger.rawValue }
+    }
+}
+
+/// 大帧保护：单帧最多重编码次数。
+enum NiuBigFrameRetries: Int, CaseIterable, Sendable {
+    case once = 1
+    case twice = 2
+
+    var title: String { "\(rawValue) 次" }
 }
 
 /// 可选：每隔一段时间自动做一次“内部刷新”（新 IDR + 编码器重建，不重连 TCP）。
@@ -1181,6 +1412,14 @@ struct NiuVideoSettings: Equatable {
     /// 静止画面每隔 N 秒插入一次黑场/暗场，强制仪表重绘。
     var staticFlash: NiuStaticFlash = .seconds15
     var staticFlashStyle: NiuStaticFlashStyle = .breathe
+    /// 自定义弹跳图案的大小（屏幕短边占比）与反弹速度。
+    var staticStickerSize: NiuStickerSize = .percent30
+    var staticStickerSpeed: NiuStickerSpeed = .px80
+    /// 大帧动态压缩：编码结果超过触发阈值时降低临时码率并重编码当前帧。
+    var bigFrameGuardEnabled = true
+    var bigFrameTrigger: NiuBigFrameTrigger = .kb128
+    var bigFrameTarget: NiuBigFrameTarget = .kb60
+    var bigFrameRetries: NiuBigFrameRetries = .twice
     /// 拖动/大幅变化结束后立即做一次内部刷新。
     var refreshAfterMotion = true
 
@@ -1198,6 +1437,12 @@ struct NiuVideoSettings: Equatable {
     private static let delaySecondsKey = "niuVideo.delaySeconds"
     private static let staticFlashKey = "niuVideo.staticFlash"
     private static let staticFlashStyleKey = "niuVideo.staticFlashStyle"
+    private static let staticStickerSizeKey = "niuVideo.stickerSize"
+    private static let staticStickerSpeedKey = "niuVideo.stickerSpeed"
+    private static let bigFrameGuardKey = "niuVideo.bigFrameGuard"
+    private static let bigFrameTriggerKey = "niuVideo.bigFrameTrigger"
+    private static let bigFrameTargetKey = "niuVideo.bigFrameTarget"
+    private static let bigFrameRetriesKey = "niuVideo.bigFrameRetries"
     private static let animationDefaultsKey = "niuVideo.animationDefaults.1_5_43"
     private static let autoRefreshMillisecondsKey = "niuVideo.autoRefreshMs"
     private static let legacyAutoRefreshKey = "niuVideo.autoRefresh"
@@ -1250,6 +1495,32 @@ struct NiuVideoSettings: Equatable {
            let flash = NiuStaticFlash(rawValue: defaults.integer(forKey: staticFlashKey)) { settings.staticFlash = flash }
         if defaults.object(forKey: staticFlashStyleKey) != nil,
            let style = NiuStaticFlashStyle(rawValue: defaults.integer(forKey: staticFlashStyleKey)) { settings.staticFlashStyle = style }
+        if defaults.object(forKey: staticStickerSizeKey) != nil,
+           let size = NiuStickerSize(rawValue: defaults.integer(forKey: staticStickerSizeKey)) {
+            settings.staticStickerSize = size
+        }
+        if defaults.object(forKey: staticStickerSpeedKey) != nil,
+           let speed = NiuStickerSpeed(rawValue: defaults.integer(forKey: staticStickerSpeedKey)) {
+            settings.staticStickerSpeed = speed
+        }
+        if defaults.object(forKey: bigFrameGuardKey) != nil {
+            settings.bigFrameGuardEnabled = defaults.bool(forKey: bigFrameGuardKey)
+        }
+        if defaults.object(forKey: bigFrameTriggerKey) != nil,
+           let trigger = NiuBigFrameTrigger(rawValue: defaults.integer(forKey: bigFrameTriggerKey)) {
+            settings.bigFrameTrigger = trigger
+        }
+        if defaults.object(forKey: bigFrameTargetKey) != nil,
+           let target = NiuBigFrameTarget(rawValue: defaults.integer(forKey: bigFrameTargetKey)) {
+            settings.bigFrameTarget = target
+        }
+        if settings.bigFrameTarget.rawValue > settings.bigFrameTrigger.rawValue {
+            settings.bigFrameTarget = NiuBigFrameTarget.allowed(upTo: settings.bigFrameTrigger).last ?? .kb24
+        }
+        if defaults.object(forKey: bigFrameRetriesKey) != nil,
+           let retries = NiuBigFrameRetries(rawValue: defaults.integer(forKey: bigFrameRetriesKey)) {
+            settings.bigFrameRetries = retries
+        }
         // 1.5.43 首次启动把旧的黑场/暗场默认切换为呼吸光影；之后尊重用户选择。
         if !defaults.bool(forKey: animationDefaultsKey) {
             if settings.staticFlashStyle == .black || settings.staticFlashStyle == .dim {
@@ -1284,6 +1555,12 @@ struct NiuVideoSettings: Equatable {
         defaults.set(delaySeconds, forKey: Self.delaySecondsKey)
         defaults.set(staticFlash.rawValue, forKey: Self.staticFlashKey)
         defaults.set(staticFlashStyle.rawValue, forKey: Self.staticFlashStyleKey)
+        defaults.set(staticStickerSize.rawValue, forKey: Self.staticStickerSizeKey)
+        defaults.set(staticStickerSpeed.rawValue, forKey: Self.staticStickerSpeedKey)
+        defaults.set(bigFrameGuardEnabled, forKey: Self.bigFrameGuardKey)
+        defaults.set(bigFrameTrigger.rawValue, forKey: Self.bigFrameTriggerKey)
+        defaults.set(bigFrameTarget.rawValue, forKey: Self.bigFrameTargetKey)
+        defaults.set(bigFrameRetries.rawValue, forKey: Self.bigFrameRetriesKey)
         defaults.set(autoRefresh.rawValue, forKey: Self.autoRefreshMillisecondsKey)
         defaults.set(refreshAfterMotion, forKey: Self.refreshAfterMotionKey)
         defaults.removeObject(forKey: Self.legacyAutoRefreshKey)
