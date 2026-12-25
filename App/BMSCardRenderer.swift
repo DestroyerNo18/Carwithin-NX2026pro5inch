@@ -17,11 +17,37 @@ enum BMSCardRenderer {
         let height: Int
         if reading == nil { height = configuration.lossDisplay == .legacy ? 122 : 64 }
         else if configuration.style == .classic { height = fields.count <= 3 ? 72 : 122 }
+        else if configuration.style == .vertical { height = 20 + 32 + fields.count * 44 }
         else { height = max(190, 64 + rows * 66) }
-        guard let context = CGContext(data: nil, width: 640, height: height, bitsPerComponent: 8, bytesPerRow: 2560,
+        let verticalLines = reading.map { configuration.lines(for: $0) }
+        func lineWidth(_ string: String, size: CGFloat) -> CGFloat {
+            let font = CTFontCreateWithName("Menlo-Bold" as CFString, size, nil)
+            let attributes: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): font
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+            return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        }
+        // 竖直多行：位图宽度只包住最宽一行（左右各 20 px 内边距），保持长条比例。
+        let width: Int
+        if configuration.style == .vertical {
+            let maximum: CGFloat
+            if let verticalLines, let header = verticalLines.first {
+                maximum = max(lineWidth(header, size: 24),
+                              verticalLines.dropFirst().map { lineWidth($0, size: 34) }.max() ?? 0)
+            } else {
+                let loss = configuration.lossDisplay == .legacy ? Self.lossLines(status: status) : ["电池 · 无实时数据"]
+                let size: CGFloat = configuration.lossDisplay == .legacy ? 36 : 32
+                maximum = loss.map { lineWidth($0, size: size) }.max() ?? 0
+            }
+            width = max(96, Int(ceil(maximum)) + 40)
+        } else {
+            width = 640
+        }
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         context.setFillColor(CGColor(gray: 0, alpha: configuration.background.opacity))
-        context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 640, height: height), cornerWidth: 16, cornerHeight: 16, transform: nil))
+        context.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)), cornerWidth: 16, cornerHeight: 16, transform: nil))
         context.fillPath()
         let white = CGColor(gray: 1, alpha: 1), muted = CGColor(gray: 0.83, alpha: 1)
         let orange = CGColor(red: 1, green: 0.7, blue: 0.25, alpha: 1)
@@ -47,17 +73,31 @@ enum BMSCardRenderer {
         }
         guard let reading else {
             if configuration.lossDisplay == .legacy {
+                let inset: CGFloat = configuration.style == .vertical ? 20 : 18
+                let textWidth = CGFloat(width) - inset * 2
                 for (index, line) in lossLines(status: status).enumerated() {
-                    text(line, CGRect(x: 18, y: 12 + index * 50, width: 604, height: 48), size: 36)
+                    text(line, CGRect(x: inset, y: 12 + CGFloat(index) * 50, width: textWidth, height: 48), size: 36)
                 }
             } else {
-                text("电池 · 无实时数据", CGRect(x: 20, y: 12, width: 600, height: 44), size: 32, color: muted)
+                let inset: CGFloat = 20
+                text("电池 · 无实时数据", CGRect(x: inset, y: 12, width: CGFloat(width) - inset * 2, height: 44), size: 32, color: muted)
             }
             return context.makeImage()
         }
         if configuration.style == .classic {
             for (index, line) in configuration.lines(for: reading).enumerated() {
                 text(line, CGRect(x: 18, y: 12 + index * 50, width: 604, height: 48), size: 36, color: reading.hasAlarm ? orange : white)
+            }
+        } else if configuration.style == .vertical {
+            // 竖直多行：沿用经典两行的字段顺序/取值，首行显示板型/告警，其后每个字段独占一行。
+            let lines = configuration.lines(for: reading)
+            let color = reading.hasAlarm ? orange : white
+            let textWidth = CGFloat(width) - 40
+            if let header = lines.first {
+                text(header, CGRect(x: 20, y: 10, width: textWidth, height: 30), size: 24, color: muted)
+            }
+            for (index, line) in lines.dropFirst().enumerated() {
+                text(line, CGRect(x: 20, y: 42 + CGFloat(index) * 44, width: textWidth, height: 42), size: 34, color: color)
             }
         } else {
             let state: String

@@ -36,11 +36,14 @@ final class NiuOutput: @unchecked Sendable {
 
     deinit { stop() }
 
-    func start(localAddress: String, targetAddress: String, onState: @escaping (String) -> Void,
+    func start(localAddress: String, targetAddress: String,
+               waitingMessage: String = "仪表已连接，等待 CarPlay 画面…",
+               onState: @escaping (String) -> Void,
                onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
         stop()
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
-                           settings: NiuVideoSettings.load(), onState: onState, onLog: onLog,
+                           settings: NiuVideoSettings.load(), waitingMessage: waitingMessage,
+                           onState: onState, onLog: onLog,
                            requestKeyframe: requestKeyframe)
         session = next
         let overlay = overlayLock.withLock { (storedBMSOverlay, storedBMSConfiguration) }
@@ -51,6 +54,12 @@ final class NiuOutput: @unchecked Sendable {
     func append(_ data: Data, codec: VideoCodec, keyframe: Bool) {
         guard codec == .h264 else { return }
         session?.append(data, keyframe: keyframe)
+    }
+
+    /// 视频投送测试 / 手机屏幕镜像：直接喂入已解码的像素帧，复用同一套缩放、BMS/图案合成、
+    /// H.264 编码、分片发送、看门狗与大帧动态压缩参数；不做二次解码。
+    func appendRawFrame(_ image: CVPixelBuffer) {
+        session?.appendRawFrame(image)
     }
 
     /// 把 BMS 悬浮窗合成进真正发给仪表的画面；手机预览层的悬浮窗不会进入编码流。
@@ -85,6 +94,7 @@ final class NiuOutput: @unchecked Sendable {
         let localAddress: String
         let targetAddress: String
         let settings: NiuVideoSettings
+        let waitingMessage: String
         let onState: (String) -> Void
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
@@ -105,6 +115,8 @@ final class NiuOutput: @unchecked Sendable {
         private var lastMotionAt = 0.0
         private var lastMotionRefreshAt = -Double.infinity
         private var previousSample: [UInt8]?
+        /// 最近一次喂入原始像素帧的时间；仅相册视频/屏幕镜像的静止采样重置使用。
+        private var lastDecodedAt = -Double.infinity
         private var bmsOverlay: CIImage?
         private var bmsConfiguration = ANTBMSCardConfiguration()
         private var delayGeneration = 0
@@ -120,12 +132,8 @@ final class NiuOutput: @unchecked Sendable {
         private var cachedAnimationPhase = -1
         private var cachedAnimationFrame: CVPixelBuffer?
         private lazy var animationCompositor = CIContext(options: [.cacheIntermediates: false])
-        /// 自定义弹跳图案（仅「弹跳图案（自定义）」风格加载；每会话从本机存储读一次）。
-        private let customSticker: NiuCustomSticker?
-        private var stickerPosition = CGPoint.zero
-        private var stickerVelocity = CGPoint.zero
-        private var stickerLastUpdate = -Double.infinity
-        private var stickerStartedAt = 0.0
+        /// 弹跳桌宠（仅「弹跳桌宠（自定义）」风格加载；每会话从本机存储读一次配置，帧按需懒加载）。
+        private var desktopPetEngine: NiuDesktopPetEngine?
 
         private var socket: TailingSocket?
         private var socketGeneration = 0
@@ -136,6 +144,8 @@ final class NiuOutput: @unchecked Sendable {
         private var parameters = VideoParameterSets(codec: .h264)
         private var waitingForIDR = true
         private var latest: CVPixelBuffer?
+        private var pendingRawFrame: CVPixelBuffer?
+        private var rawFrameScheduled = false
         private var decoded: CVPixelBuffer?
         private var decodeError: Error?
         private var encoded: Result<H264EncodedFrame, Error>?
@@ -160,16 +170,25 @@ final class NiuOutput: @unchecked Sendable {
         private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String,
-             settings: NiuVideoSettings, onState: @escaping (String) -> Void,
+             settings: NiuVideoSettings, waitingMessage: String,
+             onState: @escaping (String) -> Void,
              onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
             self.queue = queue
             self.localAddress = localAddress
             self.targetAddress = targetAddress
             self.settings = settings
+            self.waitingMessage = waitingMessage
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
-            self.customSticker = settings.staticFlashStyle == .sticker ? NiuStickerStore.load() : nil
+            if settings.staticFlashStyle == .sticker {
+                let engine = NiuDesktopPetEngine(flock: NiuDesktopPetStore.load(),
+                                                 width: settings.resolution.width,
+                                                 height: settings.resolution.height)
+                self.desktopPetEngine = engine.hasPets ? engine : nil
+            } else {
+                self.desktopPetEngine = nil
+            }
         }
 
         func start() {
@@ -225,7 +244,7 @@ final class NiuOutput: @unchecked Sendable {
                             lastSentWasKeyframe = false
                         }
                         startReader(socket, generation: generation)
-                        report("仪表已连接，等待 CarPlay 画面…")
+                        report(waitingMessage)
                         try pump(socket, generation: generation)
                         break
                     } catch {
@@ -361,6 +380,11 @@ final class NiuOutput: @unchecked Sendable {
                 let staticAnimation = isStaticAnimationActive(at: now)
                 if staticAnimation != animationWasActive {
                     animationWasActive = staticAnimation
+                    queue.sync { [self] in
+                        cachedAnimationPhase = -1
+                        cachedAnimationFrame = nil
+                        if staticAnimation { desktopPetEngine?.reset(at: now) }
+                    }
                     onLog(staticAnimation
                         ? "小牛投屏：静止动态层已开启（\(settings.staticFlashStyle.title)），用连续小变化刷新仪表"
                         : "小牛投屏：静止动态层已关闭")
@@ -452,6 +476,63 @@ final class NiuOutput: @unchecked Sendable {
             let macroblocks = ((width + 15) / 16) * ((height + 15) / 16)
             let maxFPSForLevel22 = macroblocks > 0 ? 40_500 / macroblocks : 0
             return settings.frameRate.rawValue <= maxFPSForLevel22 ? 22 : 30
+        }
+
+        /// 外部像素帧（相册视频 / ReplayKit 屏幕采集）：只保留最新一帧，合并突发输入，
+        /// 之后由 pump 按输出帧率编码发送，走与 CarPlay 源相同的 NiuOutput 链路。
+        func appendRawFrame(_ image: CVPixelBuffer) {
+            let now = ProcessInfo.processInfo.systemUptime
+            var shouldSchedule = false
+            lock.withLock {
+                guard !cancelled, acceptingFrames else { return }
+                lastSourceAt = now
+                pendingRawFrame = image
+                if !rawFrameScheduled {
+                    rawFrameScheduled = true
+                    shouldSchedule = true
+                }
+            }
+            guard shouldSchedule else { return }
+            queue.async { [self] in
+                while true {
+                    let next: CVPixelBuffer? = lock.withLock {
+                        guard !cancelled, acceptingFrames, let frame = pendingRawFrame else {
+                            pendingRawFrame = nil
+                            rawFrameScheduled = false
+                            return nil
+                        }
+                        pendingRawFrame = nil
+                        return frame
+                    }
+                    guard let next else { return }
+                    autoreleasepool { ingestRawFrame(next) }
+                }
+            }
+        }
+
+        private func ingestRawFrame(_ image: CVPixelBuffer) {
+            latest = image
+            let now = ProcessInfo.processInfo.systemUptime
+            // 与 H.264 解码后的运动采样保持同样的静止判定；非 BGRA（如 ReplayKit 的 YUV）
+            // 直接按画面活动处理，避免踩错步长，也避免把整屏镜像误判成静止。
+            if CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA {
+                if lastDecodedAt > 0, now - lastDecodedAt > 0.5 { previousSample = nil }
+                lastDecodedAt = now
+                let ratio = motionRatio(image)
+                if ratio > 0.18 {
+                    lock.withLock { lastActivityAt = now }
+                }
+                if settings.refreshAfterMotion, ratio > 0.08 {
+                    lock.withLock {
+                        motionActive = true
+                        lastMotionAt = now
+                    }
+                }
+            } else {
+                previousSample = nil
+                lastDecodedAt = -.infinity
+                lock.withLock { lastActivityAt = now }
+            }
         }
 
         func append(_ data: Data, keyframe: Bool) {
@@ -841,7 +922,7 @@ final class NiuOutput: @unchecked Sendable {
                 ]
                 output = output.applyingFilter("CIBumpDistortion", parameters: waterParams)
             }
-            let stickerActive = settings.staticFlashStyle == .sticker && customSticker != nil
+            let stickerActive = settings.staticFlashStyle == .sticker && desktopPetEngine != nil
             if !stickerActive {
                 let center = CIVector(
                     x: CGFloat(widthD / 2 + cos(angle + .pi) * widthD * 0.32),
@@ -857,8 +938,8 @@ final class NiuOutput: @unchecked Sendable {
                 let glow = CIFilter(name: "CIRadialGradient", parameters: glowParams)?.outputImage?.cropped(to: bounds)
                 if let glow { output = glow.composited(over: output) }
             }
-            if stickerActive, let sprite = stickerOverlay(at: now, width: width, height: height) {
-                output = sprite.composited(over: output)
+            if stickerActive, let sprites = desktopPetOverlay(at: now, width: width, height: height) {
+                output = sprites.composited(over: output)
             }
             animationCompositor.render(output.cropped(to: bounds), to: buffer, bounds: bounds,
                                        colorSpace: CGColorSpaceCreateDeviceRGB())
@@ -867,55 +948,39 @@ final class NiuOutput: @unchecked Sendable {
             return buffer
         }
 
-        /// 自定义弹跳图案：和旧式 CRT 屏保一样在屏幕四边反弹，并按导入视频的 10 FPS 播放序列帧。
-        private func stickerOverlay(at now: Double, width: Int, height: Int) -> CIImage? {
-            guard let sticker = customSticker, !sticker.frames.isEmpty else { return nil }
-            let boundsW = CGFloat(width), boundsH = CGFloat(height)
-            let maxSide = min(boundsW, boundsH) * CGFloat(settings.staticStickerSize.rawValue) / 100
-            guard maxSide >= 8 else { return nil }
-            let frame = sticker.frames[Int(max(0, now - stickerStartedAt) * max(1, sticker.framesPerSecond)) % sticker.frames.count]
-            let sourceW = CGFloat(max(1, frame.width)), sourceH = CGFloat(max(1, frame.height))
-            let scale = maxSide / max(sourceW, sourceH)
-            let spriteW = sourceW * scale, spriteH = sourceH * scale
-            let margin: CGFloat = 4
-            let maxX = max(margin, boundsW - spriteW - margin)
-            let maxY = max(margin, boundsH - spriteH - margin)
-            let speed = CGFloat(settings.staticStickerSpeed.rawValue) * boundsH / 480.0
-            if stickerLastUpdate.isInfinite || stickerLastUpdate > now || now - stickerLastUpdate > 0.8 {
-                stickerStartedAt = now
-                stickerPosition = CGPoint(x: min(maxX, max(margin, boundsW * 0.18)),
-                                          y: min(maxY, max(margin, boundsH * 0.20)))
-                let radians = 34.0 * Double.pi / 180.0
-                stickerVelocity = CGPoint(x: speed * CGFloat(cos(radians)),
-                                          y: speed * CGFloat(sin(radians)))
-                stickerLastUpdate = now
-            } else {
-                let dt = min(max(0, now - stickerLastUpdate), 0.25)
-                stickerLastUpdate = now
-                stickerPosition.x += stickerVelocity.x * CGFloat(dt)
-                stickerPosition.y += stickerVelocity.y * CGFloat(dt)
-                if stickerPosition.x <= margin {
-                    stickerPosition.x = margin + (margin - stickerPosition.x)
-                    stickerVelocity.x = abs(stickerVelocity.x)
-                } else if stickerPosition.x >= maxX {
-                    stickerPosition.x = maxX - (stickerPosition.x - maxX)
-                    stickerVelocity.x = -abs(stickerVelocity.x)
+        /// 弹跳桌宠：物理/状态机由 NiuDesktopPetEngine 驱动；每只桌宠按固定显示框居中渲染，
+        /// 碰撞反应或状态切换只替换当前帧素材，尺寸和位置连续不跳变。
+        private func desktopPetOverlay(at now: Double, width: Int, height: Int) -> CIImage? {
+            guard let engine = desktopPetEngine else { return nil }
+            engine.advance(to: now)
+            let items = engine.renderItems()
+            guard !items.isEmpty else { return nil }
+            let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            let canvasHeight = CGFloat(height)
+            var composite: CIImage?
+            for item in items {
+                guard let frame = NiuDesktopPetStore.frame(petID: item.petID,
+                                                           state: item.state,
+                                                           index: item.frameIndex) else { continue }
+                let source = CIImage(cgImage: frame)
+                let sourceWidth = max(1, source.extent.width)
+                let sourceHeight = max(1, source.extent.height)
+                let side = max(8, item.boxSide)
+                let scale = side / max(sourceWidth, sourceHeight)
+                let scaledWidth = sourceWidth * scale
+                let scaledHeight = sourceHeight * scale
+                let originX = item.center.x - scaledWidth / 2
+                let originY = canvasHeight - item.center.y - scaledHeight / 2
+                let sprite = source
+                    .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    .transformed(by: CGAffineTransform(translationX: originX, y: originY))
+                if let existing = composite {
+                    composite = sprite.composited(over: existing)
+                } else {
+                    composite = sprite
                 }
-                if stickerPosition.y <= margin {
-                    stickerPosition.y = margin + (margin - stickerPosition.y)
-                    stickerVelocity.y = abs(stickerVelocity.y)
-                } else if stickerPosition.y >= maxY {
-                    stickerPosition.y = maxY - (stickerPosition.y - maxY)
-                    stickerVelocity.y = -abs(stickerVelocity.y)
-                }
-                stickerPosition.x = min(maxX, max(margin, stickerPosition.x))
-                stickerPosition.y = min(maxY, max(margin, stickerPosition.y))
             }
-            let sprite = CIImage(cgImage: frame)
-                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                .transformed(by: CGAffineTransform(translationX: stickerPosition.x,
-                                                   y: boundsH - stickerPosition.y - spriteH))
-            return sprite.cropped(to: CGRect(x: 0, y: 0, width: boundsW, height: boundsH))
+            return composite?.cropped(to: bounds)
         }
 
         /// 生成一张全屏黑场/暗场：整屏像素都变化，强制仪表重绘静止区域。
@@ -1137,6 +1202,8 @@ final class NiuOutput: @unchecked Sendable {
             lock.withLock {
                 cancelled = true
                 acceptingFrames = false
+                pendingRawFrame = nil
+                rawFrameScheduled = false
             }
         }
 
@@ -1144,6 +1211,8 @@ final class NiuOutput: @unchecked Sendable {
             lock.withLock {
                 cancelled = true
                 acceptingFrames = false
+                pendingRawFrame = nil
+                rawFrameScheduled = false
             }
             if let current = takeSocket() {
                 try? current.write(NiuProtocol.end, timeout: 0.5)
@@ -1154,6 +1223,7 @@ final class NiuOutput: @unchecked Sendable {
             encoder?.invalidate()
             encoder = nil
             latest = nil
+            desktopPetEngine = nil
         }
     }
 }
@@ -1274,14 +1344,14 @@ enum NiuStaticFlashStyle: Int, CaseIterable, Sendable {
         case .black: CWL("黑场（更彻底）")
         case .breathe: CWL("呼吸光影（推荐）")
         case .water: CWL("水波光影")
-        case .sticker: CWL("弹跳图案（自定义）")
+        case .sticker: CWL("弹跳桌宠（自定义）")
         }
     }
 
     var isAnimation: Bool { self == .breathe || self == .water || self == .sticker }
 }
 
-/// 自定义弹跳图案大小：屏幕短边占比。
+/// 弹跳桌宠大小：屏幕短边占比。
 enum NiuStickerSize: Int, CaseIterable, Sendable {
     case percent10 = 10
     case percent15 = 15
@@ -1296,7 +1366,7 @@ enum NiuStickerSize: Int, CaseIterable, Sendable {
     var title: String { "\(rawValue)%" }
 }
 
-/// 自定义弹跳图案反弹速度（按 800×480 输出像素/秒标定）。
+/// 弹跳桌宠初始速度（按 800×480 输出像素/秒标定）。
 enum NiuStickerSpeed: Int, CaseIterable, Sendable {
     case px40 = 40
     case px60 = 60
@@ -1412,13 +1482,14 @@ struct NiuVideoSettings: Equatable {
     /// 静止画面每隔 N 秒插入一次黑场/暗场，强制仪表重绘。
     var staticFlash: NiuStaticFlash = .seconds15
     var staticFlashStyle: NiuStaticFlashStyle = .breathe
-    /// 自定义弹跳图案的大小（屏幕短边占比）与反弹速度。
+    /// 旧版单图案默认大小/速度，仅用于从 1.5.474 及以前迁移到桌宠 1；新桌宠按只保存在桌宠配置中。
     var staticStickerSize: NiuStickerSize = .percent30
     var staticStickerSpeed: NiuStickerSpeed = .px80
     /// 大帧动态压缩：编码结果超过触发阈值时降低临时码率并重编码当前帧。
+    /// 1.5.476 修订版默认触发阈值 60 KB、目标 32 KB。
     var bigFrameGuardEnabled = true
-    var bigFrameTrigger: NiuBigFrameTrigger = .kb128
-    var bigFrameTarget: NiuBigFrameTarget = .kb60
+    var bigFrameTrigger: NiuBigFrameTrigger = .kb60
+    var bigFrameTarget: NiuBigFrameTarget = .kb32
     var bigFrameRetries: NiuBigFrameRetries = .twice
     /// 拖动/大幅变化结束后立即做一次内部刷新。
     var refreshAfterMotion = true
@@ -1448,6 +1519,8 @@ struct NiuVideoSettings: Equatable {
     private static let legacyAutoRefreshKey = "niuVideo.autoRefresh"
     private static let refreshAfterMotionKey = "niuVideo.refreshAfterMotion"
     private static let recommendedDefaultsKey = "niuVideo.recommendedDefaults.1_5_31"
+    /// 1.5.476 修订版：只把仍停留在旧默认 128→60 KB 的设置迁移到 60→32 KB；用户自定义值保持不动。
+    private static let bigFrameDefaultsKey = "niuVideo.bigFrameDefaults.60to32"
 
     static func load(defaults: UserDefaults = .standard) -> NiuVideoSettings {
         // 1.5.31 首次启动把实车调好的参数写成默认值；只执行一次，之后尊重用户修改。
@@ -1536,6 +1609,15 @@ struct NiuVideoSettings: Equatable {
             // 1.5.1 存的是秒；迁移到毫秒档。
             let seconds = defaults.integer(forKey: legacyAutoRefreshKey)
             if seconds > 0, let refresh = NiuAutoRefresh(rawValue: seconds * 1000) { settings.autoRefresh = refresh }
+        }
+        // 1.5.476 修订版仅一次性迁移旧默认值；手动改过的阈值/目标不受影响。
+        if !defaults.bool(forKey: bigFrameDefaultsKey) {
+            if settings.bigFrameTrigger == .kb128, settings.bigFrameTarget == .kb60 {
+                settings.bigFrameTrigger = .kb60
+                settings.bigFrameTarget = .kb32
+                settings.save(defaults: defaults)
+            }
+            defaults.set(true, forKey: bigFrameDefaultsKey)
         }
         return settings
     }

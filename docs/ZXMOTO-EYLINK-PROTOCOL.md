@@ -180,7 +180,7 @@ EYLink 等待网络：未能完成操作。（Network.NWError错误50 - Network 
 另外 v5 增加了锁屏/后台诊断：每 30 秒写一条 `后台心跳`，崩溃（未捕获异常或 SIGABRT/SIGSEGV 等）写 `CRASH` 行，
 配合 iPhone 的三处设置（CarPlay 锁定时允许、自动开启画中画、App 内锁屏与后台继续运行）判断“锁屏 5 分钟后退出”的原因。
 
-诊断日志持久化在 App 的 `Documents/Diagnostics/`（`current.log` + 轮转 `previous.log`，合计约 2 MB，
+诊断日志持久化在 App 的 `Documents/Diagnostics/`（1.5.476 起为 `current.log` + `previous.log` + `previous-2…11.log` 主日志，12 份×512 KB 约 6 MB，另有 `snapshots*.log` 断联/恢复快照约 1 MB；
 文件 App › 我的 iPhone › CarWithin › Diagnostics 可直接查看），**App 被系统终止后仍保留**；
 启动时先写 `App 启动：…` 和 `上次运行最后一行：…`，App 内「日志 → 载入已保存日志」可查看上次运行记录。
 

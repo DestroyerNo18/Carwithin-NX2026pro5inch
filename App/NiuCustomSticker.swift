@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// 用户导入的弹跳图案（单张 PNG 或 ≤5 秒视频抽出的 10 FPS 序列）。
+/// 用户导入的弹跳桌宠素材（单张 PNG 或 ≤5 秒视频抽出的 10 FPS 序列）。
 struct NiuCustomSticker {
     static let maximumDuration: TimeInterval = 5.0
     static let framesPerSecond: Double = 10
@@ -50,7 +50,7 @@ enum NiuStickerImportError: LocalizedError {
         case .emptyAfterKeying:
             return "绿幕抠除后没有剩下可见画面，请确认素材是绿幕背景，或改用带透明通道的 PNG。"
         case .cannotCreateFrame:
-            return "无法生成图案帧，请换一个小一点的素材再试。"
+            return "无法生成桌宠素材帧，请换一个小一点的素材再试。"
         }
     }
 }
@@ -229,107 +229,5 @@ enum NiuStickerImporter {
             }
             return image
         }
-    }
-}
-
-/// 存到 Application Support/NiuCustomSticker：manifest.json + frame_000.png…
-enum NiuStickerStore {
-    private struct Manifest: Codable {
-        let framesPerSecond: Double
-        let frameCount: Int
-        let width: Int
-        let height: Int
-        let isVideo: Bool
-        let createdAt: Date
-        let sourceName: String
-    }
-
-    private static var directoryURL: URL? {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                                  in: .userDomainMask).first else { return nil }
-        return base.appendingPathComponent("NiuCustomSticker", isDirectory: true)
-    }
-
-    private static func manifestURL(_ directory: URL) -> URL {
-        directory.appendingPathComponent("manifest.json")
-    }
-
-    static func metadata() -> (summary: String, isVideo: Bool)? {
-        guard let directory = directoryURL,
-              let data = try? Data(contentsOf: manifestURL(directory)),
-              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              manifest.frameCount > 0 else { return nil }
-        let summary: String
-        if manifest.isVideo {
-            let duration = Double(manifest.frameCount) / max(1, manifest.framesPerSecond)
-            summary = String(format: "视频 · %.1f 秒 · %d 帧", duration, manifest.frameCount)
-        } else {
-            summary = "图片 · \(manifest.width)×\(manifest.height)"
-        }
-        return (summary, manifest.isVideo)
-    }
-
-    static var summary: String {
-        metadata()?.summary ?? "未导入"
-    }
-
-    static func load() -> NiuCustomSticker? {
-        guard let directory = directoryURL,
-              let data = try? Data(contentsOf: manifestURL(directory)),
-              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              manifest.frameCount > 0 else { return nil }
-        var frames: [CGImage] = []
-        frames.reserveCapacity(manifest.frameCount)
-        for index in 0..<manifest.frameCount {
-            let url = directory.appendingPathComponent(String(format: "frame_%03d.png", index))
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let frame = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-            frames.append(frame)
-        }
-        return NiuCustomSticker(frames: frames, framesPerSecond: manifest.framesPerSecond,
-                                isVideo: manifest.isVideo, createdAt: manifest.createdAt,
-                                sourceName: manifest.sourceName)
-    }
-
-    static func save(_ sticker: NiuCustomSticker) throws {
-        guard let directory = directoryURL, let first = sticker.frames.first else {
-            throw NiuStickerImportError.cannotCreateFrame
-        }
-        let fileManager = FileManager.default
-        let parent = directory.deletingLastPathComponent()
-        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
-        let temporary = parent.appendingPathComponent("NiuCustomSticker.importing", isDirectory: true)
-        try? fileManager.removeItem(at: temporary)
-        try fileManager.createDirectory(at: temporary, withIntermediateDirectories: true)
-        do {
-            for (index, frame) in sticker.frames.enumerated() {
-                let url = temporary.appendingPathComponent(String(format: "frame_%03d.png", index))
-                guard let destination = CGImageDestinationCreateWithURL(
-                    url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
-                    throw NiuStickerImportError.cannotCreateFrame
-                }
-                CGImageDestinationAddImage(destination, frame, nil)
-                guard CGImageDestinationFinalize(destination) else {
-                    throw NiuStickerImportError.cannotCreateFrame
-                }
-            }
-            let manifest = Manifest(framesPerSecond: sticker.framesPerSecond,
-                                    frameCount: sticker.frames.count,
-                                    width: first.width, height: first.height,
-                                    isVideo: sticker.isVideo, createdAt: sticker.createdAt,
-                                    sourceName: sticker.sourceName)
-            let data = try JSONEncoder().encode(manifest)
-            try data.write(to: manifestURL(temporary), options: .atomic)
-            try? fileManager.removeItem(at: directory)
-            try fileManager.moveItem(at: temporary, to: directory)
-        } catch {
-            try? fileManager.removeItem(at: temporary)
-            throw error
-        }
-    }
-
-    static func delete() {
-        guard let directory = directoryURL else { return }
-        try? FileManager.default.removeItem(at: directory)
     }
 }

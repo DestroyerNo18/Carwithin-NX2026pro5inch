@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CoreGraphics
+import CoreVideo
 
 /// All listener/session state is confined to queue. UI callbacks are always main-thread.
 final class NativeReceiver {
@@ -93,6 +94,8 @@ final class NativeReceiver {
     private let tailingSeven = TailingSevenOutput()
     var onTailingState: ((String) -> Void)?
     private let niu = NiuOutput()
+    private let niuExternalLock = NSLock()
+    private var niuExternalToken: UUID?
     var onNiuState: ((String) -> Void)?
     private let zxmoto = ZxMotoOutput()
     var onZxMotoState: ((String) -> Void)?
@@ -153,6 +156,34 @@ final class NativeReceiver {
         niu.requestDeepRefresh()
     }
 
+    /// 相册视频测试 / 屏幕镜像实验：NativeReceiver 未运行时，用独立外部像素源
+    /// 直接启动同一个 NiuOutput（仍读取 NiuVideoSettings 的编码、分片与大帧保护设置）。
+    /// 返回本次外部源 token，迟到的解码/采集回调必须带匹配 token 才会进入 NiuOutput，
+    /// 避免停止后马上启动 CarPlay 时旧帧混入新会话。
+    @discardableResult
+    func startNiuExternalSource(targetAddress: String, waitingMessage: String,
+                                onState: @escaping (String) -> Void,
+                                onLog: @escaping (String) -> Void) -> UUID {
+        let token = UUID()
+        niuExternalLock.withLock { niuExternalToken = token }
+        guard let local = ReceiverConfiguration.wifiIPv4Address() else { return token }
+        niu.start(localAddress: local, targetAddress: targetAddress,
+                  waitingMessage: waitingMessage,
+                  onState: onState, onLog: onLog, requestKeyframe: {})
+        return token
+    }
+
+    func appendNiuExternalFrame(_ image: CVPixelBuffer, token: UUID) {
+        let current = niuExternalLock.withLock { niuExternalToken == token }
+        guard current else { return }
+        niu.appendRawFrame(image)
+    }
+
+    func stopNiuExternalSource() {
+        niuExternalLock.withLock { niuExternalToken = nil }
+        niu.stop()
+    }
+
     private func watchVideoAfterReconnect(_ instrument: ReconnectingInstrument, address: String, run: UUID) {
         queue.async { [weak self] in
             guard let self, self.generation == run else { return }
@@ -182,6 +213,7 @@ final class NativeReceiver {
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true,
                preferredViewer: UUID? = nil, requestNinebotNavigation: (() -> Void)? = nil) {
+        niuExternalLock.withLock { niuExternalToken = nil }
         let listening = onListening
         queue.async { [weak self] in
             guard let self else { return }

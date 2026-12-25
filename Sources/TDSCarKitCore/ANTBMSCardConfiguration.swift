@@ -75,8 +75,14 @@ public struct ANTBMSCardConfiguration: Equatable, Sendable {
         public var title: String { self == .automatic ? "自动推荐" : "自定义" }
     }
     public enum Style: Int, CaseIterable, Sendable {
-        case classic, prominent
-        public var title: String { self == .classic ? "经典两行" : "大字卡片" }
+        case classic, prominent, vertical
+        public var title: String {
+            switch self {
+            case .classic: "经典两行"
+            case .prominent: "大字卡片"
+            case .vertical: "竖直多行"
+            }
+        }
     }
     public enum LossDisplay: Int, CaseIterable, Sendable {
         case compact, hidden, legacy
@@ -119,7 +125,10 @@ public struct ANTBMSCardConfiguration: Equatable, Sendable {
     public func overlayFrame(in bounds: CGRect, imageSize: CGSize) -> CGRect {
         guard bounds.width > 0, bounds.height > 0, imageSize.width > 0, imageSize.height > 0 else { return .zero }
         let margin = min(max(6, bounds.width * 0.007), min(bounds.width, bounds.height) / 4)
-        let scale = min(bounds.width * CGFloat(size.widthFraction) / imageSize.width,
+        // 竖直多行按 640 宽基准缩放字号/行高，实际位图宽度只包住文字，避免卡片右侧留出大块空白；
+        // 其余样式仍按位图宽度占视频宽度的比例缩放，保持原有布局。
+        let referenceWidth = style == .vertical ? 640 : imageSize.width
+        let scale = min(bounds.width * CGFloat(size.widthFraction) / referenceWidth,
                         (bounds.height - 2 * margin) / imageSize.height,
                         (bounds.width - 2 * margin) / imageSize.width)
         let width = imageSize.width * scale, height = imageSize.height * scale
@@ -187,6 +196,11 @@ public struct ANTBMSCardConfiguration: Equatable, Sendable {
 
     public func lines(for reading: ANTBMSReading) -> [String] {
         let tokens = fields.map { $0.text(reading) }
+        if style == .vertical {
+            var header = reading.family.shortName
+            if reading.hasAlarm { header += " · 告警" }
+            return [header] + tokens
+        }
         let split = tokens.count <= 3 ? tokens.count : (tokens.count + 1) / 2
         var lines = [reading.family.shortName + "  " + tokens.prefix(split).joined(separator: "  ")]
         if reading.hasAlarm { lines[0] += " · 告警" }

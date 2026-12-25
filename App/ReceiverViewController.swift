@@ -14,6 +14,7 @@ import NetworkExtension
 import CoreLocation
 import PhotosUI
 import ImageIO
+import ReplayKit
 import UniformTypeIdentifiers
 import Security
 
@@ -83,6 +84,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let locationKeepAliveSwitch = UISwitch()
     private let autoWiFiSwitch = UISwitch()
     private var awaitingNetworkPermission = false
+    private var awaitingWhenInUseLocation = false
     private var awaitingAlwaysLocation = false
     private var locationKeepAliveRunning = false
     private var locationPromptShown = false
@@ -114,6 +116,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var importingVehicleIcon = false
     private var importingNiuSticker = false
     private var niuStickerPickerIsMedia = false
+    private var niuStickerImportPetID: UUID?
+    private var niuStickerImportReplacingStateID: UUID?
+    private var generatingEmojiPets = false
+    private var autoEmojiPresetStarted = false
+    private var pendingLocationPromptAfterSettings = false
+    private static let desktopPetUpgradeNoticeKey = "firstLaunchNotice.v1_5_475"
+    private static let emojiPresetAutoFillKey = "niuDesktopPet.autoEmojiPreset.v1_5_476"
+    private static let locationKeepAlivePromptKey = "locationKeepAlivePromptShown"
+    /// 1.5.476 修订版：两步定位授权中「始终允许」说明弹窗的独立标记。
+    private static let locationAlwaysUpgradePromptKey = "locationAlwaysUpgradePromptShown"
+    private static let headUnitOutputDefaultKey = "headUnitOutputDefault.niu"
     /// 0 = off, 1 = when leaving the app, 2 = as soon as CarPlay shows.
     private let pictureInPictureTiming = ChoiceMenu(items: [CWL("关闭"), CWL("离开 App 时"), CWL("出画面后立即")])
     private var didRequestImmediatePiP = false
@@ -347,11 +360,30 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let niuWeakReconnectSwitch = UISwitch()
     private let niuBigFrameGuardSwitch = UISwitch()
     private let niuStatus = StatusLabel()
+    private let niuMirrorStatus = StatusLabel()
+    private let niuTestButton = UIButton(type: .system)
+    private let niuAlbumVideoTest = NiuAlbumVideoTest()
+    private var niuVideoTestSessionID: UUID?
+    private var niuVideoTestTempURL: URL?
+    private var niuVideoTestPickerIsMedia = false
+    private var importingNiuVideoTest = false
+    private var niuVideoTestActive: Bool { niuVideoTestSessionID != nil }
+    private let niuScreenMirror = NiuScreenMirror()
+    private let niuScreenMirrorSwitch = UISwitch()
+    private var niuScreenMirrorSessionID: UUID?
+    private var niuScreenMirrorActive: Bool { niuScreenMirrorSessionID != nil }
+    private var niuExternalSessionActive: Bool { niuVideoTestActive || niuScreenMirrorActive }
     private func updateNiuStatus(_ message: String) {
-        niuStatus.text = message; niuCardStatus.text = message
+        niuStatus.text = message; niuCardStatus.text = message; niuMirrorStatus.text = message
+    }
+    private func updateNiuTestButton() {
+        niuTestButton.configuration?.title = niuVideoTestActive ? CWL("停止视频测试") : CWL("相册视频测试")
+        niuTestButton.isEnabled = niuVideoTestActive ||
+            (!running && !waitingForNetwork && outputMode == .niu && !importingNiuVideoTest)
     }
     private func refreshNiuIdleStatus() {
-        guard !running else { return }
+        updateNiuTestButton()
+        guard !running, !niuExternalSessionActive else { return }
         let settings = NiuVideoSettings.load()
         updateNiuStatus(CWL("等待启动 CarPlay · {1} · {2} FPS · {3} kbps · 源 {4} FPS · 仪表 IP：{5}", [
             settings.resolution.title, String(settings.frameRate.rawValue), String(settings.bitrate / 1000),
@@ -434,7 +466,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             case .ninebot43: return CWL("九号 4.3 寸")
             case .ninebot: return CWL("九号 5 寸")
             case .ninebotSeven: return CWL("九号 7 寸")
-            case .niu: return CWL("小牛 NX 风速 Pro 5 寸")
+            case .niu: return CWL("赛道/风速pro/u3pro")
             case .tailing: return CWL("台铃 4.3 寸")
             case .declaredProtocol: return CWL("协议预设仪表")
             case .tailingSeven: return CWL("台铃 7 寸") + CWL("（实验）")
@@ -576,7 +608,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         let index = headUnitOutput.selectedSegmentIndex
-        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .browser
+        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .niu
     }
     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i || outputMode == .zeehoAE6 || outputMode == .zeehoAE3 }
@@ -645,7 +677,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .autoupdatingCurrent
-        formatter.dateFormat = "HH:mm:ss.SSS"
+        // 1.5.476：日志跨天保留后仅 HH:mm:ss 无法区分日期，改为 月-日 时:分:秒.毫秒。
+        formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
         return formatter
     }()
     private var launchedTransportTest = false
@@ -799,11 +832,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        promptForLocationKeepAliveIfNeeded()
+        // 首次启动即后台生成 Emoji 桌宠默认预设：不等待也不依赖任何弹窗，不额外弹窗，不切换黑场方式。
+        autoFillEmojiPetsIfNeeded()
+        let showingUpgradeNotice = presentDesktopPetUpgradeNoticeIfNeeded()
+        if !showingUpgradeNotice {
+            promptForLocationKeepAliveIfNeeded()
+        }
         if locationKeepAliveSwitch.isOn, locationManager.authorizationStatus == .authorizedAlways {
             startLocationKeepAlive()
         }
-        if !running { modeChanged() }
+        if !running, !niuExternalSessionActive { modeChanged() }
         runPendingProjectionCommand()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -846,6 +884,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        let appInfo = Bundle.main.infoDictionary ?? [:]
+        log(CWL("CarWithin 版本：{1}（{2}）", [
+            String(describing: appInfo["CFBundleShortVersionString"] as? String ?? "-"),
+            String(describing: appInfo["CFBundleVersion"] as? String ?? "-")
+        ]))
+        log("1.5.476 修订版 4（基于 1.5.475 核心，已移除云组网网络维护/等待代码）：大帧保护默认 60→32 KB · 首次启动自动 Emoji 桌宠预设（15% / 140 px/s / 随机 / 碰撞反应状态 3，黑场保持呼吸光影）· BMS 窄长条「竖直多行」· 默认输出「赛道/风速pro/u3pro」· 定位两步授权 · 主日志保留 12 份")
         title = "CarWithin"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
@@ -1078,7 +1122,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         tailingCard.addArrangedSubview(tailingSettings)
         stack.addArrangedSubview(tailingCard)
 
-        configureConnectionCard(niuCard, title: CWL("小牛 NX 风速 Pro 5 寸"), symbol: "scooter", color: .systemGreen,
+        configureConnectionCard(niuCard, title: CWL("赛道/风速pro/u3pro"), symbol: "scooter", color: .systemGreen,
             instructions: CWL("iPhone 加入「NIU Link+」仪表热点，再启动本机 CarPlay。画面以 800×480 全屏显示在仪表上，导航操作请在 iPhone 上完成。"),
             status: niuCardStatus)
         let niuSettings = UIButton(type: .system)
@@ -1095,6 +1139,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.log("小牛投屏：手动刷新仪表画面")
         }, for: .touchUpInside)
         niuCard.addArrangedSubview(niuRefresh)
+        niuTestButton.configuration = .tinted()
+        niuTestButton.configuration?.title = CWL("相册视频测试")
+        niuTestButton.addTarget(self, action: #selector(toggleNiuVideoTest), for: .touchUpInside)
+        niuCard.addArrangedSubview(niuTestButton)
         stack.addArrangedSubview(niuCard)
 
         configureConnectionCard(airPlayCard, title: CWL("AirPlay 连接"), symbol: "airplayvideo", color: .systemBlue,
@@ -1447,6 +1495,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     deinit {
+        niuAlbumVideoTest.stop()
+        niuScreenMirror.stop()
         instrumentAutoStartTimer?.invalidate()
         wifiPathMonitor.cancel()
         networkStartupTask?.cancel()
@@ -1666,39 +1716,166 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
+    /// 1.5.475 首次启动弹窗：说明弹跳桌宠升级、免责声明，并强调检查「始终使用位置信息」。
+    @discardableResult
+    private func presentDesktopPetUpgradeNoticeIfNeeded() -> Bool {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.desktopPetUpgradeNoticeKey),
+              presentedViewController == nil,
+              view.window != nil else { return false }
+        defaults.set(true, forKey: Self.desktopPetUpgradeNoticeKey)
+        let alert = UIAlertController(
+            title: CWL("1.5.475 · 弹跳桌宠升级"),
+            message: CWL("本次升级把「弹跳图案」升级为「弹跳桌宠」：最多 10 只桌宠同屏反弹，每只可单独设置图案大小和初始速度，并支持桌宠间相互碰撞；每只最多可导入 6 个状态素材（PNG 或 ≤5 秒绿幕视频），可设顺序/随机切换、碰撞换状态、播完自动换，以及碰撞时临时播放一次的反应状态。\n\n免责声明：桌宠与碰撞换状态属于趣味实验功能，不保证所有仪表固件、网络和长时间运行下都稳定；多只桌宠、频繁碰撞和大素材会增加发热、耗电与单帧体积，可能影响投屏画质或触发重连。请先在停车状态短测确认，骑行中请勿操作手机。\n\n重要提醒：请务必在 CarWithin「设置 → 后台与画中画」开启「始终使用位置信息」，并到 iPhone「设置 → 隐私与安全性 → 定位服务 → CarWithin」确认选择「始终」。否则锁屏、切到其他 App 或进入后台时，CarPlay 与桌宠投屏可能卡住、黑屏或断开。"),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: CWL("去设置检查定位"), style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.pendingLocationPromptAfterSettings = true
+            self.log("1.5.475 升级提示：用户前往检查「始终使用位置信息」设置")
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        })
+        alert.addAction(UIAlertAction(title: CWL("我知道了"), style: .cancel) { [weak self] _ in
+            DispatchQueue.main.async { self?.promptForLocationKeepAliveIfNeeded() }
+        })
+        present(alert, animated: true)
+        log("1.5.475 升级提示：弹跳桌宠、免责声明与始终使用位置信息检查")
+        return true
+    }
+
+    /// 定位保活两步授权：
+    /// 1. 首次先用自定义弹窗说明，再只向系统申请「使用 App 期间」；
+    /// 2. 系统授权后（或旧版已拿到「使用 App 期间」时）再弹一次说明，点「始终允许」后由系统第二次确认升级为「始终允许」。
     private func promptForLocationKeepAliveIfNeeded(force: Bool = false) {
         guard locationKeepAliveSwitch.isOn else { return }
-        let status = locationManager.authorizationStatus
-        guard status != .authorizedAlways else { return }
-        let promptKey = "locationKeepAlivePromptShown"
-        guard force || !UserDefaults.standard.bool(forKey: promptKey) else { return }
-        UserDefaults.standard.set(true, forKey: promptKey)
+        switch locationManager.authorizationStatus {
+        case .authorizedAlways:
+            startLocationKeepAlive()
+        case .authorizedWhenInUse:
+            presentAlwaysLocationPromptIfNeeded(force: force)
+        case .notDetermined, .denied, .restricted:
+            presentLocationPromptIfNeeded(force: force)
+        @unknown default:
+            break
+        }
+    }
+
+    private func presentLocationPromptIfNeeded(force: Bool) {
+        guard locationKeepAliveSwitch.isOn,
+              locationManager.authorizationStatus != .authorizedAlways,
+              locationManager.authorizationStatus != .authorizedWhenInUse,
+              viewIfLoaded?.window != nil else { return }
+        let defaults = UserDefaults.standard
+        guard force || !defaults.bool(forKey: Self.locationKeepAlivePromptKey) else { return }
+        defaults.set(true, forKey: Self.locationKeepAlivePromptKey)
         locationPromptShown = true
+        scheduleLocationPrompt()
+    }
+
+    /// 弹窗可覆盖在当前已打开的 App 内设置页之上；若顶层控制器正在关闭则稍后重试。
+    private func locationAlertPresenter(retries: Int, retry: @escaping () -> Void) -> UIViewController? {
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController {
+            if next.isBeingDismissed {
+                if retries < 40 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: retry) }
+                return nil
+            }
+            presenter = next
+        }
+        guard presenter.viewIfLoaded?.window != nil, !presenter.isBeingDismissed else {
+            if retries < 40 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: retry) }
+            return nil
+        }
+        return presenter
+    }
+
+    private func scheduleLocationPrompt(retries: Int = 0) {
+        guard locationKeepAliveSwitch.isOn, viewIfLoaded?.window != nil else { return }
+        let status = locationManager.authorizationStatus
+        guard status == .notDetermined || status == .denied || status == .restricted else { return }
+        guard let presenter = locationAlertPresenter(retries: retries, retry: { [weak self] in
+            self?.scheduleLocationPrompt(retries: retries + 1)
+        }) else { return }
         let alert = UIAlertController(
             title: CWL("锁屏保活需要定位权限"),
-            message: CWL("为了避免锁屏后 CarPlay 画面卡住，CarWithin 需要使用「始终允许」的低精度定位保活。不会记录或上传位置坐标；不需要时可在此关闭。"),
+            message: status == .notDetermined
+                ? CWL("第一步：点「允许」后请在系统弹窗选择「使用 App 期间」。\n\n下一步 CarWithin 会再弹一次说明，请你再点「始终允许」，用于锁屏后以低精度定位保持 CarPlay 与仪表投屏。不会记录或上传位置坐标；不需要时可在此关闭。")
+                : CWL("定位权限已被拒绝或限制。请在系统设置中允许 CarWithin 使用位置信息并选择「始终」，用于锁屏保活；不会记录或上传位置坐标。"),
             preferredStyle: .alert
         )
         if status == .notDetermined {
             alert.addAction(UIAlertAction(title: CWL("允许"), style: .default) { [weak self] _ in
-                self?.locationManager.requestAlwaysAuthorization()
+                guard let self else { return }
+                self.awaitingWhenInUseLocation = true
+                self.log("定位权限：请求第一步「使用 App 期间」授权")
+                self.locationManager.requestWhenInUseAuthorization()
             })
         }
-        alert.addAction(UIAlertAction(title: CWL("去设置"), style: .default) { _ in
+        alert.addAction(UIAlertAction(title: CWL("去设置"), style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.pendingLocationPromptAfterSettings = true
+            self.log("定位权限：用户前往系统设置开启定位")
             guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
             UIApplication.shared.open(url)
         })
         alert.addAction(UIAlertAction(title: CWL("稍后"), style: .cancel))
-        var presenter: UIViewController = self
-        while let next = presenter.presentedViewController { presenter = next }
+        presenter.present(alert, animated: true)
+    }
+
+    private func presentAlwaysLocationPromptIfNeeded(force: Bool = false, delay: TimeInterval = 0) {
+        guard locationKeepAliveSwitch.isOn,
+              locationManager.authorizationStatus == .authorizedWhenInUse,
+              viewIfLoaded?.window != nil else { return }
+        let defaults = UserDefaults.standard
+        guard force || !defaults.bool(forKey: Self.locationAlwaysUpgradePromptKey) else { return }
+        defaults.set(true, forKey: Self.locationAlwaysUpgradePromptKey)
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.scheduleAlwaysLocationPrompt()
+            }
+        } else {
+            scheduleAlwaysLocationPrompt()
+        }
+    }
+
+    private func scheduleAlwaysLocationPrompt(retries: Int = 0) {
+        guard locationKeepAliveSwitch.isOn,
+              locationManager.authorizationStatus == .authorizedWhenInUse,
+              viewIfLoaded?.window != nil else { return }
+        guard let presenter = locationAlertPresenter(retries: retries, retry: { [weak self] in
+            self?.scheduleAlwaysLocationPrompt(retries: retries + 1)
+        }) else { return }
+        let alert = UIAlertController(
+            title: CWL("最后一步：允许「始终」使用位置信息"),
+            message: CWL("请点「始终允许」，再在系统弹窗中选择「始终允许」或「更改始终允许」。\n\n这样锁屏后 CarWithin 才能用低精度定位保持 CarPlay 与仪表投屏；不会记录或上传位置坐标，可随时在系统设置中关闭。"),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: CWL("始终允许"), style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.awaitingAlwaysLocation = true
+            self.log("定位权限：请求第二步「始终允许」确认")
+            DispatchQueue.main.async { self.locationManager.requestAlwaysAuthorization() }
+        })
+        alert.addAction(UIAlertAction(title: CWL("去设置"), style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.pendingLocationPromptAfterSettings = true
+            self.log("定位权限：用户前往系统设置选择「始终」")
+            guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+            UIApplication.shared.open(url)
+        })
+        alert.addAction(UIAlertAction(title: CWL("稍后"), style: .cancel) { [weak self] _ in
+            self?.log("定位权限：已暂缓升级为「始终允许」，锁屏保活效果可能受限")
+        })
         presenter.present(alert, animated: true)
     }
 
     private func startLocationKeepAlive() {
         guard locationKeepAliveSwitch.isOn else { return }
-        let status = locationManager.authorizationStatus
-        switch status {
+        switch locationManager.authorizationStatus {
         case .authorizedAlways:
+            awaitingWhenInUseLocation = false
             awaitingAlwaysLocation = false
             locationManager.allowsBackgroundLocationUpdates = true
             locationManager.pausesLocationUpdatesAutomatically = false
@@ -1708,10 +1885,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 locationKeepAliveRunning = true
                 log("后台定位保持已开启（低精度，仅用于锁屏保活）")
             }
-        case .authorizedWhenInUse, .notDetermined:
-            awaitingAlwaysLocation = true
-            locationManager.requestAlwaysAuthorization()
+        case .authorizedWhenInUse:
+            // 不直接向系统请求：先显示第二步说明弹窗，用户点「始终允许」后再调用 requestAlwaysAuthorization。
+            presentAlwaysLocationPromptIfNeeded()
+        case .notDetermined:
+            promptForLocationKeepAliveIfNeeded()
         case .denied, .restricted:
+            awaitingWhenInUseLocation = false
             awaitingAlwaysLocation = false
             log("后台定位保持未开启：定位权限被拒绝或被限制")
             statusLabel.text = CWL("请在系统设置中允许 CarWithin 始终使用位置信息。")
@@ -2204,15 +2384,28 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func detectNetwork() { refreshCurrentNetwork(requestPermission: true) }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
         if locationKeepAliveSwitch.isOn {
-            switch manager.authorizationStatus {
+            switch status {
             case .authorizedAlways:
+                awaitingWhenInUseLocation = false
                 awaitingAlwaysLocation = false
-                if running { startLocationKeepAlive() }
+                startLocationKeepAlive()
+            case .authorizedWhenInUse:
+                if awaitingAlwaysLocation {
+                    awaitingAlwaysLocation = false
+                    log("定位权限：系统仍保持「使用 App 期间」，锁屏后台保活可能受限")
+                }
+                let justReturnedFromSystemPrompt = awaitingWhenInUseLocation
+                awaitingWhenInUseLocation = false
+                presentAlwaysLocationPromptIfNeeded(delay: justReturnedFromSystemPrompt ? 0.4 : 0)
             case .denied, .restricted:
+                awaitingWhenInUseLocation = false
                 awaitingAlwaysLocation = false
                 log("后台定位保持未开启：定位权限被拒绝或被限制")
-            default:
+            case .notDetermined:
+                break
+            @unknown default:
                 break
             }
         }
@@ -2411,6 +2604,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
+        if niuVideoTestActive { stopNiuVideoTest(reason: "小牛相册视频测试：启动 CarPlay，已停止测试") }
+        if niuScreenMirrorActive { stopNiuScreenMirror(reason: "小牛屏幕镜像：启动 CarPlay，已停止实验") }
         stopVogeTestPattern()
         let startupAt = ProcessInfo.processInfo.systemUptime
         if modeControl.selectedSegmentIndex == 1 {
@@ -2923,6 +3118,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     @objc private func modeChanged() {
+        if niuVideoTestActive { stopNiuVideoTest(reason: "小牛相册视频测试：切换模式，已停止") }
+        if niuScreenMirrorActive { stopNiuScreenMirror(reason: "小牛屏幕镜像：切换模式，已停止") }
         stopVogeTestPattern()
         ensureInstrumentAutoStartTimer()
         if UIDevice.current.userInterfaceIdiom == .phone { modeControl.selectedSegmentIndex = 1 }
@@ -3001,6 +3198,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         niuActiveDelaySwitch.isEnabled = value
         niuWeakReconnectSwitch.isEnabled = value
         niuBigFrameGuardSwitch.isEnabled = value
+        niuScreenMirrorSwitch.isEnabled = value || niuScreenMirrorActive
         ninebotVehicleAutoWakeSwitch.isEnabled = value
         zxmotoAddressField.isEnabled = value
         zxmotoPortField.isEnabled = value
@@ -3026,6 +3224,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func becameActive() {
         refreshNetworkAddresses()
         refreshProjectionActivity()
+        if pendingLocationPromptAfterSettings, presentedViewController == nil {
+            pendingLocationPromptAfterSettings = false
+            promptForLocationKeepAliveIfNeeded()
+        }
+        if locationKeepAliveSwitch.isOn, locationManager.authorizationStatus == .authorizedAlways {
+            startLocationKeepAlive()
+        }
         runPendingProjectionCommand()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -3198,13 +3403,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         ensureInstrumentAutoStartTimer()
         refreshNetworkAddresses()
         guard running else {
-            if !waitingForNetwork { modeChanged() }
+            if !waitingForNetwork, !niuExternalSessionActive { modeChanged() }
             return
         }
         // Light/dark changes were ignored while off screen; send the current state once.
         DispatchQueue.main.async { [weak self] in self?.applyAppearance() }
     }
     @objc private func backgrounded() {
+        if niuVideoTestActive { stopNiuVideoTest(reason: "小牛相册视频测试：App 进入后台，已停止") }
+        if niuScreenMirrorActive { stopNiuScreenMirror(reason: "小牛屏幕镜像：App 进入后台，已停止") }
         stopVogeTestPattern()
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
@@ -3321,11 +3528,21 @@ extension ReceiverViewController {
         reloadVehiclePresets()
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
-        let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
-        let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
+        // 默认输出改为「赛道/风速pro/u3pro」（.niu）；已有明确保存的其他输出保持不变。
+        let defaultOutput: HeadUnitOutput = .niu
+        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : defaultOutput
+        let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : defaultOutput } ?? legacyOutput
+        var restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
+        if !defaults.bool(forKey: Self.headUnitOutputDefaultKey) {
+            defaults.set(true, forKey: Self.headUnitOutputDefaultKey)
+            // 旧版默认会把「浏览器」写入 headUnitOutputV2；首次启动本次打包时迁移为默认输出。
+            if restoredOutput == .browser, defaults.string(forKey: "importedVehiclePresetID") == nil {
+                restoredOutput = defaultOutput
+                defaults.set(restoredOutput.rawValue, forKey: "headUnitOutputV2")
+            }
+        }
         // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
-        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? HeadUnitOutput.browser.menuIndex
+        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? defaultOutput.menuIndex
         if let id = defaults.string(forKey: "importedVehiclePresetID"),
            let index = vehiclePresets.firstIndex(where: { $0.id == id }) {
             headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.count + index
@@ -3394,6 +3611,8 @@ extension ReceiverViewController {
         niuWeakReconnectSwitch.addTarget(self, action: #selector(niuWeakReconnectChanged), for: .valueChanged)
         niuBigFrameGuardSwitch.isOn = NiuVideoSettings.load().bigFrameGuardEnabled
         niuBigFrameGuardSwitch.addTarget(self, action: #selector(niuBigFrameGuardChanged), for: .valueChanged)
+        niuScreenMirrorSwitch.isOn = false
+        niuScreenMirrorSwitch.addTarget(self, action: #selector(niuScreenMirrorChanged), for: .valueChanged)
         defaults.register(defaults: [Self.ninebotVehicleAutoWakeKey: true])
         ninebotVehicleAutoWakeSwitch.isOn = defaults.bool(forKey: Self.ninebotVehicleAutoWakeKey)
         ninebotVehicleAutoWakeSwitch.addTarget(self, action: #selector(ninebotVehicleAutoWakeChanged), for: .valueChanged)
@@ -3703,6 +3922,8 @@ extension ReceiverViewController {
     }
 
     @objc private func headUnitOutputChanged() {
+        if niuVideoTestActive { stopNiuVideoTest(reason: "小牛相册视频测试：切换输出，已停止") }
+        if niuScreenMirrorActive { stopNiuScreenMirror(reason: "小牛屏幕镜像：切换输出，已停止") }
         stopVogeTestPattern()
         saveMotorcycleAddress()
         motorcycleScanGeneration += 1; motorcycleScanner?.stop(); motorcycleScanner = nil
@@ -4330,112 +4551,409 @@ extension ReceiverViewController {
                     settings.staticFlashStyle = style
                     settings.save()
                     (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
-                    if style == .sticker, NiuStickerStore.metadata() == nil {
-                        self.alert(CWL("请先导入弹跳图案"), CWL("已选择「弹跳图案（自定义）」。请返回输出设置，进入「弹跳图案」导入 PNG 或不超过 5 秒的绿幕视频；未导入前会回退为呼吸光影。"))
+                    if style == .sticker, !NiuDesktopPetStore.hasAnyMedia {
+                        self.alert(CWL("请先导入桌宠素材"), CWL("已选择「弹跳桌宠（自定义）」。请返回输出设置，进入「弹跳桌宠」为桌宠导入 PNG 或不超过 5 秒的绿幕视频；未导入前会回退为呼吸光影。"))
                     }
                 }
                 row.checked = { NiuVideoSettings.load().staticFlashStyle == style }
                 return row
             }
-            return [SettingsSection(footer: CWL("呼吸光影（推荐）：整屏亮度轻微呼吸 + 缓慢移动柔光，用 10 Hz 小 P 帧持续刷新，最不容易触发仪表大帧缓冲；水波光影：在此基础上加轻微涟漪；弹跳图案（自定义）：把白圈换成自选 PNG/≤5 秒绿幕动画，像 CRT 屏保一样在画面上反弹；暗场/黑场：一帧全屏变化。静止时才会触发，行驶中画面变化不会插入。"), rows)]
+            return [SettingsSection(footer: CWL("呼吸光影（推荐）：整屏亮度轻微呼吸 + 缓慢移动柔光，用 10 Hz 小 P 帧持续刷新，最不容易触发仪表大帧缓冲；水波光影：在此基础上加轻微涟漪；弹跳桌宠（自定义）：最多 10 只桌宠各自反弹并相互碰撞，每只可配最多 6 个状态素材和碰撞反应；暗场/黑场：一帧全屏变化。静止时才会触发，行驶中画面变化不会插入。"), rows)]
         }
     }
 
-    /// 自定义弹跳图案：导入 PNG / 绿幕视频，调整大小与反弹速度。
-    fileprivate func niuStickerPage() -> SettingsPageController {
-        page(CWL("弹跳图案")) { [unowned self] in
-            var previewRows: [SettingsRow] = []
-            let metadata = NiuStickerStore.metadata()
-            if let metadata, let sticker = NiuStickerStore.load(), let first = sticker.frames.first {
-                let thumbnail = UIImageView(image: UIImage(cgImage: first))
-                thumbnail.contentMode = .scaleAspectFit
-                thumbnail.backgroundColor = .secondarySystemBackground
-                thumbnail.layer.cornerRadius = 8
-                thumbnail.clipsToBounds = true
-                thumbnail.widthAnchor.constraint(equalToConstant: 84).isActive = true
-                thumbnail.heightAnchor.constraint(equalToConstant: 84).isActive = true
-                let label = UILabel()
-                label.text = metadata.summary + " · " + sticker.sourceName
-                label.font = .preferredFont(forTextStyle: .body)
-                label.numberOfLines = 0
-                let row = UIStackView(arrangedSubviews: [thumbnail, label])
-                row.spacing = 12
-                row.alignment = .center
-                previewRows.append(.view(row))
-            } else {
-                previewRows.append(.info(CWL("当前素材"), CWL("尚未导入")))
-            }
-            if importingNiuSticker {
-                previewRows.append(.info(CWL("状态"), CWL("正在处理素材，请稍候…")))
-            }
-            let previewSection = SettingsSection(CWL("当前图案"), footer: CWL("素材只保存在本机。视频和不透明图片会自动抠除绿幕并裁掉透明边缘；带透明通道的 PNG 保留原透明。修改后需重新启动 CarPlay 生效。"), previewRows)
+    // MARK: - 弹跳桌宠设置页
 
-            var importRows: [SettingsRow] = []
-            if running {
-                importRows.append(.info(CWL("状态"), CWL("停止 CarPlay 后可更换图案")))
-            } else if importingNiuSticker {
-                importRows.append(.info(CWL("状态"), CWL("正在处理素材…")))
-            } else {
-                importRows.append(.action(CWL("从照片选择图片或视频"), icon: ("photo.on.rectangle", .systemBlue)) { [unowned self] in
-                    self.pickNiuStickerMedia()
-                })
-                importRows.append(.action(CWL("从“文件”导入 PNG / 视频"), icon: ("folder", .systemBlue)) { [unowned self] in
-                    self.pickNiuStickerFile()
-                })
-                if metadata != nil {
-                    importRows.append(.action(CWL("删除已导入图案"), icon: ("trash", .systemRed), destructive: true) { [unowned self] in
-                        guard !self.running else { return }
-                        NiuStickerStore.delete()
-                        self.log("小牛投屏：已删除弹跳图案")
-                        self.reloadVisibleSettings()
-                    })
-                }
-            }
-            let importSection = SettingsSection(CWL("导入素材"), footer: CWL("支持 PNG 图片或不超过 5 秒的视频（例如绿幕素材；视频按 10 FPS 抽帧，最多 50 帧）。视频、未带透明通道的图片会自动抠除绿色背景并裁边；带透明通道的 PNG 保留透明。"), importRows)
+    private func niuDesktopPetPreviewRow(image: CGImage, text: String) -> SettingsRow {
+        let thumbnail = UIImageView(image: UIImage(cgImage: image))
+        thumbnail.contentMode = .scaleAspectFit
+        thumbnail.backgroundColor = .secondarySystemBackground
+        thumbnail.layer.cornerRadius = 8
+        thumbnail.clipsToBounds = true
+        thumbnail.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        thumbnail.heightAnchor.constraint(equalToConstant: 84).isActive = true
+        let label = UILabel()
+        label.text = text
+        label.font = .preferredFont(forTextStyle: .body)
+        label.numberOfLines = 0
+        let row = UIStackView(arrangedSubviews: [thumbnail, label])
+        row.spacing = 12
+        row.alignment = .center
+        return .view(row)
+    }
 
-            let animationSection = SettingsSection(CWL("弹跳动画"), footer: CWL("画面静止达到「静止黑场间隔」后，图案会像老式 CRT 屏保一样在屏幕四周反弹，并以 10 Hz 小变化刷新仪表。大小按输出画面短边占比计算；速度按 800×480 画面标定。把「黑场方式」选为「弹跳图案（自定义）」后生效；成功导入后会自动切换。"), [
-                .page(CWL("图案大小"), icon: ("arrow.up.left.and.arrow.down.right", .systemPurple), detail: { "\(NiuVideoSettings.load().staticStickerSize.rawValue)%（短边）" }) { [unowned self] in
-                    self.niuStickerSizePage()
-                },
-                .page(CWL("反弹速度"), icon: ("speedometer", .systemOrange), detail: { NiuVideoSettings.load().staticStickerSpeed.title }) { [unowned self] in
-                    self.niuStickerSpeedPage()
+    private func niuDesktopPetTitle(for petID: UUID) -> String {
+        let flock = NiuDesktopPetStore.load()
+        if let index = flock.activePets.firstIndex(where: { $0.id == petID }) {
+            return CWL("桌宠 {1}", [String(index + 1)])
+        }
+        return CWL("桌宠设置")
+    }
+
+    fileprivate func niuDesktopPetsPage() -> SettingsPageController {
+        page(CWL("弹跳桌宠")) { [unowned self] in
+            let flock = NiuDesktopPetStore.load()
+            let active = flock.activePets
+            let countMenu = ChoiceMenu(items: (1...NiuDesktopPetStore.maximumPets).map {
+                CWL("{1} 只", [String($0)])
+            })
+            countMenu.selectedSegmentIndex = max(0, min(flock.count - 1, NiuDesktopPetStore.maximumPets - 1))
+            countMenu.isEnabled = !self.running && !self.generatingEmojiPets
+            countMenu.addAction(UIAction { [weak self, weak countMenu] _ in
+                guard let self, let countMenu, !self.running, !self.generatingEmojiPets else { return }
+                do {
+                    let count = countMenu.selectedSegmentIndex + 1
+                    try NiuDesktopPetStore.setCount(count)
+                    self.log(CWL("小牛投屏：弹跳桌宠数量设为 {1} 只", [String(count)]))
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                } catch {
+                    self.alert(CWL("无法修改桌宠数量"), error.localizedDescription)
                 }
+            }, for: .valueChanged)
+            let overview = SettingsSection(CWL("桌宠数量"), footer: CWL("可设置 1–10 只桌宠，默认 1 只。减少数量时保留已导入的桌宠素材，之后再增加数量会恢复；每只桌宠至少导入 1 个状态素材后才会出现在仪表上。"), [
+                .control(CWL("同屏桌宠数量"), icon: ("square.grid.2x2.fill", .systemPurple), countMenu),
+                .info(CWL("已设置"), NiuDesktopPetStore.summary)
             ])
-            return [previewSection, importSection, animationSection]
+            var petRows: [SettingsRow] = []
+            for (index, pet) in active.enumerated() {
+                let row = SettingsRow.page(CWL("桌宠 {1}", [String(index + 1)]), icon: ("pawprint.fill", .systemPink), detail: { [weak self] in
+                    guard self != nil else { return nil }
+                    let current = NiuDesktopPetStore.load().pets.first(where: { $0.id == pet.id }) ?? pet
+                    if current.states.isEmpty { return CWL("未设置状态素材") }
+                    let reaction = current.reactionState == nil ? "" : CWL(" · 有碰撞反应")
+                    return CWL("{1} 个状态 · {2}% · {3} px/s{4}", [
+                        String(current.states.count), String(current.sizePercent),
+                        String(current.initialSpeed), reaction
+                    ])
+                }) { [unowned self] in
+                    self.niuDesktopPetDetailPage(petID: pet.id)
+                }
+                petRows.append(row)
+            }
+            var emojiRows: [SettingsRow] = [
+                .action(CWL("一键 Emoji 填充（10 只 × 6 状态）"), icon: ("face.smiling", .systemYellow),
+                        detail: { self.generatingEmojiPets ? CWL("正在生成…") : CWL("Apple 小黄豆") }) { [unowned self] in
+                    self.promptEmojiPetFill()
+                }
+            ]
+            if self.generatingEmojiPets {
+                emojiRows.append(.info(CWL("状态"), CWL("正在生成 10 只桌宠的 60 个 Emoji 状态素材…")))
+            }
+            let emojiSection = SettingsSection(CWL("快速填充"), footer: CWL("一键生成 10 只桌宠，每只随机抽取 6 个互不重复的 Apple 小黄豆 Emoji 状态素材（共 60 个），并覆盖当前全部桌宠素材和设置。默认大小 15%、初始速度 140 px/s、随机下一个、碰撞反应状态为状态 3；生成后仍可在下方逐只调整大小、速度、状态、顺序和碰撞反应。首次启动会自动生成一次预设，保持黑场方式默认「呼吸光影」不变。"), emojiRows)
+            var sections: [SettingsSection] = [
+                overview,
+                emojiSection,
+                SettingsSection(CWL("桌宠列表"), footer: CWL("每只桌宠独立保存图案大小、初始速度、状态素材、切换顺序、自动切换和碰撞反应。修改后重新启动 CarPlay 生效。"), petRows)
+            ]
+            if self.running {
+                sections.append(SettingsSection([.info(CWL("提示"), CWL("CarPlay 运行中，停止后可修改桌宠设置。"))]))
+            }
+            if flock.pets.contains(where: { !$0.states.isEmpty }) {
+                sections.append(SettingsSection(footer: CWL("清空后会删除全部桌宠素材并恢复为 1 只空桌宠，无法撤销。"), [
+                    .action(CWL("清空全部桌宠素材"), icon: ("trash", .systemRed), destructive: true) { [weak self] in
+                        guard let self, !self.running else { return }
+                        let confirm = UIAlertController(title: CWL("清空全部桌宠素材？"), message: CWL("会删除所有桌宠的状态素材并恢复为 1 只空桌宠，无法撤销。"), preferredStyle: .alert)
+                        confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+                        confirm.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { [weak self] _ in
+                            NiuDesktopPetStore.deleteAll()
+                            self?.log("小牛投屏：已清空全部弹跳桌宠素材")
+                            self?.reloadVisibleSettings()
+                        })
+                        (self.settingsNavigation?.topViewController ?? self).present(confirm, animated: true)
+                    }
+                ]))
+            }
+            return sections
         }
     }
 
-    fileprivate func niuStickerSizePage() -> SettingsPageController {
+    fileprivate func niuDesktopPetDetailPage(petID: UUID) -> SettingsPageController {
+        let title = niuDesktopPetTitle(for: petID)
+        return page(title) { [unowned self] in
+            let flock = NiuDesktopPetStore.load()
+            guard let pet = flock.pets.first(where: { $0.id == petID }) else {
+                return [SettingsSection([.info(CWL("桌宠"), CWL("这只桌宠已不存在，请返回列表。"))])]
+            }
+            var sections: [SettingsSection] = []
+
+            var previewRows: [SettingsRow] = []
+            if let first = pet.states.first,
+               let image = NiuDesktopPetStore.frame(petID: petID, state: first) {
+                previewRows.append(self.niuDesktopPetPreviewRow(
+                    image: image,
+                    text: CWL("{1}/6 个状态 · {2}% · {3} px/s · {4}", [
+                        String(pet.states.count), String(pet.sizePercent),
+                        String(pet.initialSpeed), pet.orderMode.title
+                    ])
+                ))
+            } else {
+                previewRows.append(.info(CWL("当前状态"), CWL("尚未导入状态素材")))
+            }
+            if let reaction = pet.reactionState, let reactionIndex = pet.states.firstIndex(where: { $0.id == reaction.id }) {
+                previewRows.append(.info(CWL("碰撞反应"), CWL("状态 {1} · {2}", [String(reactionIndex + 1), reaction.summary])))
+            } else {
+                previewRows.append(.info(CWL("碰撞反应"), CWL("无（按碰撞切换规则）")))
+            }
+            sections.append(SettingsSection(CWL("当前桌宠"), footer: CWL("素材只保存在本机。视频和不透明图片会自动抠除绿幕并裁边；带透明通道的 PNG 保留透明。"), previewRows))
+
+            var stateRows: [SettingsRow] = []
+            for (index, state) in pet.states.enumerated() {
+                let reactionMark = pet.reactionStateID == state.id ? CWL("（碰撞反应）") : ""
+                let row = SettingsRow.page(CWL("状态 {1}{2}", [String(index + 1), reactionMark]),
+                                           icon: (state.isVideo ? "video.fill" : "photo.fill", .systemBlue),
+                                           detail: { "\(state.summary) · \(state.sourceName)" }) { [unowned self] in
+                    self.niuDesktopPetStatePage(petID: petID, stateID: state.id)
+                }
+                stateRows.append(row)
+            }
+            if self.importingNiuSticker, self.niuStickerImportPetID == petID {
+                stateRows.append(.info(CWL("状态"), CWL("正在处理素材，请稍候…")))
+            } else if self.running {
+                stateRows.append(.info(CWL("状态"), CWL("停止 CarPlay 后可修改状态素材")))
+            } else if pet.states.count >= NiuDesktopPetStore.maximumStatesPerPet {
+                stateRows.append(.info(CWL("状态上限"), CWL("已达到 6 个状态素材上限，可进入已有状态替换或删除。")))
+            } else if !self.importingNiuSticker {
+                stateRows.append(.action(CWL("从照片添加状态素材（{1}/6）", [String(pet.states.count)]), icon: ("photo.on.rectangle", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerMedia(petID: petID, replacingStateID: nil)
+                })
+                stateRows.append(.action(CWL("从“文件”添加状态素材（{1}/6）", [String(pet.states.count)]), icon: ("folder", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerFile(petID: petID, replacingStateID: nil)
+                })
+            }
+            sections.append(SettingsSection(CWL("状态素材（{1}/6）", [String(pet.states.count)]), footer: CWL("每个状态可为 PNG 或不超过 5 秒的绿幕视频（10 FPS 抽帧，最多 50 帧，最大边 320 px）；最多 6 个状态。状态素材同时用于普通轮播和碰撞反应。"), stateRows))
+
+            let sizeDetail = "\(pet.sizePercent)%（短边）"
+            let speedDetail = NiuStickerSpeed(rawValue: pet.initialSpeed)?.title ?? "\(pet.initialSpeed) px/s"
+            let orderRow = SettingsRow.action(CWL("状态切换顺序"), icon: ("arrow.left.arrow.right", .systemPurple), detail: { pet.orderMode.title }) { [unowned self] in
+                guard !self.running else { return }
+                var current = NiuDesktopPetStore.load()
+                guard let index = current.pets.firstIndex(where: { $0.id == petID }) else { return }
+                current.pets[index].orderMode = current.pets[index].orderMode == .sequential ? .random : .sequential
+                do {
+                    try NiuDesktopPetStore.updatePet(current.pets[index])
+                    self.log(CWL("小牛投屏：桌宠切换顺序设为 {1}", [current.pets[index].orderMode.title]))
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                } catch {
+                    self.alert(CWL("无法修改切换顺序"), error.localizedDescription)
+                }
+            }
+            let autoSwitch = UISwitch()
+            autoSwitch.isOn = pet.autoAdvance
+            autoSwitch.isEnabled = !self.running
+            autoSwitch.addAction(UIAction { [weak self, weak autoSwitch] _ in
+                guard let self, let autoSwitch, !self.running else { return }
+                var current = NiuDesktopPetStore.load()
+                guard let index = current.pets.firstIndex(where: { $0.id == petID }) else { return }
+                current.pets[index].autoAdvance = autoSwitch.isOn
+                do {
+                    try NiuDesktopPetStore.updatePet(current.pets[index])
+                    self.log(CWL("小牛投屏：桌宠自动切换状态 {1}", [autoSwitch.isOn ? CWL("开启") : CWL("关闭")]))
+                    self.reloadVisibleSettings()
+                } catch {
+                    autoSwitch.isOn = !autoSwitch.isOn
+                    self.alert(CWL("无法修改自动切换"), error.localizedDescription)
+                }
+            }, for: .valueChanged)
+            let reactionText: String
+            if let reaction = pet.reactionState, let index = pet.states.firstIndex(where: { $0.id == reaction.id }) {
+                reactionText = CWL("状态 {1} · {2}", [String(index + 1), reaction.summary])
+            } else {
+                reactionText = CWL("无（按碰撞切换规则）")
+            }
+            let reactionRow = SettingsRow.page(CWL("碰撞反应状态"), icon: ("bolt.heart.fill", .systemPink), detail: { reactionText }) { [unowned self] in
+                self.niuDesktopPetReactionPage(petID: petID)
+            }
+            sections.append(SettingsSection(CWL("外观与切换"), footer: CWL("自动切换关闭：只有桌宠之间碰撞才按顺序/随机换基础状态；撞屏幕边缘只反弹、不换状态。自动切换开启：视频播完一遍或 PNG 停留 2 秒后自动换，碰撞只反弹并优先播放碰撞反应状态。选择碰撞反应状态后，碰撞时临时播一遍再恢复碰撞前的状态和进度。修改后重新启动 CarPlay 生效。"), [
+                .page(CWL("图案大小"), icon: ("arrow.up.left.and.arrow.down.right", .systemPurple), detail: { sizeDetail }) { [unowned self] in
+                    self.niuDesktopPetSizePage(petID: petID)
+                },
+                .page(CWL("初始速度"), icon: ("speedometer", .systemOrange), detail: { speedDetail }) { [unowned self] in
+                    self.niuDesktopPetSpeedPage(petID: petID)
+                },
+                orderRow,
+                .control(CWL("播放完自动切换状态"), icon: ("timer", .systemTeal), autoSwitch),
+                reactionRow
+            ]))
+
+            if !pet.states.isEmpty {
+                sections.append(SettingsSection(footer: CWL("只清空当前这只桌宠的全部状态素材，不影响其他桌宠。"), [
+                    .action(CWL("清空这只桌宠的素材"), icon: ("trash", .systemRed), destructive: true) { [unowned self] in
+                        guard !self.running else { return }
+                        let confirm = UIAlertController(title: CWL("清空这只桌宠的状态素材？"), message: CWL("会删除全部 \(pet.states.count) 个状态素材，无法撤销。"), preferredStyle: .alert)
+                        confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+                        confirm.addAction(UIAlertAction(title: CWL("清空"), style: .destructive) { [weak self] _ in
+                            do {
+                                try NiuDesktopPetStore.clearPetStates(petID: petID)
+                                self?.log("小牛投屏：已清空一只桌宠的状态素材")
+                                self?.reloadVisibleSettings()
+                            } catch {
+                                self?.alert(CWL("无法清空素材"), error.localizedDescription)
+                            }
+                        })
+                        (self.settingsNavigation?.topViewController ?? self).present(confirm, animated: true)
+                    }
+                ]))
+            }
+            return sections
+        }
+    }
+
+    fileprivate func niuDesktopPetStatePage(petID: UUID, stateID: UUID) -> SettingsPageController {
+        page(CWL("状态素材")) { [unowned self] in
+            let flock = NiuDesktopPetStore.load()
+            guard let pet = flock.pets.first(where: { $0.id == petID }),
+                  let state = pet.states.first(where: { $0.id == stateID }) else {
+                return [SettingsSection([.info(CWL("状态"), CWL("这个状态素材已不存在，请返回。"))])]
+            }
+            var infoRows: [SettingsRow] = []
+            if let image = NiuDesktopPetStore.frame(petID: petID, state: state) {
+                infoRows.append(self.niuDesktopPetPreviewRow(image: image, text: "\(state.summary) · \(state.sourceName)"))
+            }
+            infoRows.append(.info(CWL("素材类型"), state.isVideo ? CWL("绿幕视频") : CWL("图片 / PNG")))
+            infoRows.append(.info(CWL("帧信息"), CWL("{1} 帧 · {2} FPS", [String(state.frameCount), String(format: "%.0f", state.framesPerSecond)])))
+            infoRows.append(.info(CWL("抠像后尺寸"), "\(state.width)×\(state.height) px"))
+            infoRows.append(.info(CWL("碰撞反应状态"), pet.reactionStateID == state.id ? CWL("是") : CWL("否")))
+
+            var actionRows: [SettingsRow] = []
+            if self.running {
+                actionRows.append(.info(CWL("状态"), CWL("停止 CarPlay 后可修改状态素材")))
+            } else if self.importingNiuSticker {
+                actionRows.append(.info(CWL("状态"), CWL("正在处理素材，请稍候…")))
+            } else {
+                actionRows.append(.action(CWL("从照片替换此状态"), icon: ("photo.on.rectangle", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerMedia(petID: petID, replacingStateID: stateID)
+                })
+                actionRows.append(.action(CWL("从“文件”替换此状态"), icon: ("folder", .systemBlue)) { [unowned self] in
+                    self.pickNiuStickerFile(petID: petID, replacingStateID: stateID)
+                })
+                var reactionRow = SettingsRow.action(pet.reactionStateID == state.id ? CWL("取消碰撞反应状态") : CWL("设为碰撞反应状态"),
+                                                     icon: ("bolt.heart.fill", .systemPink)) { [unowned self] in
+                    guard !self.running else { return }
+                    var current = NiuDesktopPetStore.load()
+                    guard let index = current.pets.firstIndex(where: { $0.id == petID }) else { return }
+                    current.pets[index].reactionStateID = current.pets[index].reactionStateID == stateID ? nil : stateID
+                    do {
+                        try NiuDesktopPetStore.updatePet(current.pets[index])
+                        self.log(current.pets[index].reactionStateID == nil
+                                 ? "小牛投屏：已取消桌宠碰撞反应状态"
+                                 : "小牛投屏：已设置桌宠碰撞反应状态")
+                        (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    } catch {
+                        self.alert(CWL("无法修改碰撞反应状态"), error.localizedDescription)
+                    }
+                }
+                reactionRow.checked = { NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })?.reactionStateID == stateID }
+                actionRows.append(reactionRow)
+                actionRows.append(.action(CWL("删除此状态素材"), icon: ("trash", .systemRed), destructive: true) { [unowned self] in
+                    guard !self.running else { return }
+                    let confirm = UIAlertController(title: CWL("删除状态素材？"), message: CWL("删除后无法撤销；如果它被设为碰撞反应状态，也会同时取消。"), preferredStyle: .alert)
+                    confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+                    confirm.addAction(UIAlertAction(title: CWL("删除"), style: .destructive) { [weak self] _ in
+                        do {
+                            try NiuDesktopPetStore.deleteState(petID: petID, stateID: stateID)
+                            self?.log("小牛投屏：已删除桌宠状态素材")
+                            self?.settingsNavigation?.popViewController(animated: true)
+                        } catch {
+                            self?.alert(CWL("无法删除状态素材"), error.localizedDescription)
+                        }
+                    })
+                    (self.settingsNavigation?.topViewController ?? self).present(confirm, animated: true)
+                })
+            }
+            return [
+                SettingsSection(CWL("当前状态"), footer: CWL("同一只桌宠的各状态按显示框最大边等比缩放并居中，切换状态时体型和碰撞范围保持稳定。"), infoRows),
+                SettingsSection(CWL("操作"), footer: CWL("替换会保留这个状态在桌宠中的顺序与碰撞反应引用。"), actionRows)
+            ]
+        }
+    }
+
+    fileprivate func niuDesktopPetSizePage(petID: UUID) -> SettingsPageController {
         page(CWL("图案大小")) { [unowned self] in
+            let pet = NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })
             let rows = NiuStickerSize.allCases.map { size in
                 var row = SettingsRow.action(size.title) { [unowned self] in
                     guard !self.running else { return }
-                    var settings = NiuVideoSettings.load()
-                    settings.staticStickerSize = size
-                    settings.save()
-                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    var flock = NiuDesktopPetStore.load()
+                    guard let index = flock.pets.firstIndex(where: { $0.id == petID }) else { return }
+                    flock.pets[index].sizePercent = size.rawValue
+                    do {
+                        try NiuDesktopPetStore.updatePet(flock.pets[index])
+                        (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    } catch {
+                        self.alert(CWL("无法修改图案大小"), error.localizedDescription)
+                    }
                 }
-                row.checked = { NiuVideoSettings.load().staticStickerSize == size }
+                row.checked = { NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })?.sizePercent == size.rawValue }
                 return row
             }
-            return [SettingsSection(footer: CWL("图案最大边占输出画面短边的百分比。800×480 下 30% 约为 144 px 高；按图案原始宽高比缩放。修改后下次启动 CarPlay 生效。"), rows)]
+            return [SettingsSection(footer: CWL("图案最大边占输出画面短边的百分比（每只桌宠独立）；默认 15%，800×480 下 30% 约为 144 px、15% 约为 72 px。桌宠碰撞圆也会随显示框大小变化。当前：\(pet?.sizePercent ?? 15)%。修改后重新启动 CarPlay 生效。"), rows)]
         }
     }
 
-    fileprivate func niuStickerSpeedPage() -> SettingsPageController {
-        page(CWL("反弹速度")) { [unowned self] in
+    fileprivate func niuDesktopPetSpeedPage(petID: UUID) -> SettingsPageController {
+        page(CWL("初始速度")) { [unowned self] in
+            let pet = NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })
             let rows = NiuStickerSpeed.allCases.map { speed in
                 var row = SettingsRow.action(speed.title) { [unowned self] in
                     guard !self.running else { return }
-                    var settings = NiuVideoSettings.load()
-                    settings.staticStickerSpeed = speed
-                    settings.save()
-                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    var flock = NiuDesktopPetStore.load()
+                    guard let index = flock.pets.firstIndex(where: { $0.id == petID }) else { return }
+                    flock.pets[index].initialSpeed = speed.rawValue
+                    do {
+                        try NiuDesktopPetStore.updatePet(flock.pets[index])
+                        (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    } catch {
+                        self.alert(CWL("无法修改初始速度"), error.localizedDescription)
+                    }
                 }
-                row.checked = { NiuVideoSettings.load().staticStickerSpeed == speed }
+                row.checked = { NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })?.initialSpeed == speed.rawValue }
                 return row
             }
-            return [SettingsSection(footer: CWL("反弹速度按 800×480 输出画面标定（像素/秒），低分辨率会按短边比例缩放。速度越快，P 帧变化区域移动越快；一般 60–100 像素/秒比较像 CRT 屏保。修改后下次启动 CarPlay 生效。"), rows)]
+            return [SettingsSection(footer: CWL("初始速度按 800×480 输出画面标定（像素/秒，低分辨率按短边比例缩放），碰撞反弹后会改变实际速度；默认 140 像素/秒。当前：\(pet?.initialSpeed ?? 140) 像素/秒。修改后重新启动 CarPlay 生效。"), rows)]
+        }
+    }
+
+    fileprivate func niuDesktopPetReactionPage(petID: UUID) -> SettingsPageController {
+        page(CWL("碰撞反应状态")) { [unowned self] in
+            let flock = NiuDesktopPetStore.load()
+            guard let pet = flock.pets.first(where: { $0.id == petID }) else {
+                return [SettingsSection([.info(CWL("桌宠"), CWL("这只桌宠已不存在。"))])]
+            }
+            var rows: [SettingsRow] = []
+            var noneRow = SettingsRow.action(CWL("无（按碰撞切换规则）")) { [unowned self] in
+                guard !self.running else { return }
+                var current = NiuDesktopPetStore.load()
+                guard let index = current.pets.firstIndex(where: { $0.id == petID }) else { return }
+                current.pets[index].reactionStateID = nil
+                do {
+                    try NiuDesktopPetStore.updatePet(current.pets[index])
+                    self.log("小牛投屏：已关闭桌宠碰撞反应状态")
+                    (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                } catch {
+                    self.alert(CWL("无法修改碰撞反应状态"), error.localizedDescription)
+                }
+            }
+            noneRow.checked = { NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })?.reactionStateID == nil }
+            rows.append(noneRow)
+            for (index, state) in pet.states.enumerated() {
+                var row = SettingsRow.action(CWL("状态 {1} · {2}", [String(index + 1), state.summary]),
+                                             icon: (state.isVideo ? "video.fill" : "photo.fill", .systemBlue)) { [unowned self] in
+                    guard !self.running else { return }
+                    var current = NiuDesktopPetStore.load()
+                    guard let petIndex = current.pets.firstIndex(where: { $0.id == petID }) else { return }
+                    current.pets[petIndex].reactionStateID = state.id
+                    do {
+                        try NiuDesktopPetStore.updatePet(current.pets[petIndex])
+                        self.log(CWL("小牛投屏：已设置桌宠碰撞反应状态为状态 {1}", [String(index + 1)]))
+                        (self.settingsNavigation?.topViewController as? SettingsPageController)?.reload()
+                    } catch {
+                        self.alert(CWL("无法修改碰撞反应状态"), error.localizedDescription)
+                    }
+                }
+                row.checked = { NiuDesktopPetStore.load().pets.first(where: { $0.id == petID })?.reactionStateID == state.id }
+                rows.append(row)
+            }
+            return [SettingsSection(footer: CWL("选择的反应状态只在桌宠之间碰撞时临时播放一遍，然后恢复碰撞前的状态和进度；播放期间物理反弹继续，基础自动切换暂停。撞屏幕边缘不触发。当前桌宠有 \(pet.states.count) 个状态素材；若选择「无」，碰撞时按顺序/随机切换规则处理。"), rows)]
         }
     }
 
@@ -4841,8 +5359,396 @@ extension ReceiverViewController {
         (settingsNavigation ?? self).present(picker, animated: true)
     }
 
-    private func pickNiuStickerMedia() {
+    // MARK: - 小牛相册视频测试与屏幕镜像实验
+
+    @objc private func toggleNiuVideoTest() {
+        if niuVideoTestActive {
+            stopNiuVideoTest(reason: "小牛相册视频测试：已手动停止")
+            return
+        }
+        guard !running, !waitingForNetwork else {
+            alert(CWL("请先停止 CarPlay"), CWL("相册视频测试与 CarPlay 互斥，请先停止当前投屏再测试。"))
+            return
+        }
+        guard outputMode == .niu, !importingNiuVideoTest else { return }
+        if niuScreenMirrorActive {
+            stopNiuScreenMirror(reason: "小牛屏幕镜像：切换到相册视频测试，已停止")
+        }
+        guard ReceiverConfiguration.wifiIPv4Address() != nil else {
+            alert(CWL("请先连接仪表 Wi-Fi"), CWL("请让 iPhone 加入「NIU Link+」仪表热点并获取 IP 后再选择相册视频。"))
+            return
+        }
+        view.endEditing(true)
+        UserDefaults.standard.set(niuAddressField.text ?? "", forKey: "niuAddress")
+        niuVideoTestPickerIsMedia = true
+        var configuration = PHPickerConfiguration()
+        configuration.filter = .videos
+        configuration.selectionLimit = 1
+        configuration.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    private func importNiuTestVideo(from provider: NSItemProvider) {
+        guard !importingNiuVideoTest else { return }
+        importingNiuVideoTest = true
+        updateNiuTestButton()
+        statusLabel.text = CWL("正在读取相册视频…")
+        let typeIdentifier = provider.registeredTypeIdentifiers.first { identifier in
+            guard let type = UTType(identifier) else { return false }
+            return type.conforms(to: .movie) || type.conforms(to: .video)
+        } ?? UTType.movie.identifier
+        provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, error in
+            var copied: URL?
+            var failure = error
+            if let url {
+                let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension
+                let destination = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("CarWithin-NiuVideoTest-\(UUID().uuidString).\(ext)")
+                do {
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    copied = destination
+                } catch { failure = error }
+            }
+            DispatchQueue.main.async {
+                guard let self else {
+                    if let copied { try? FileManager.default.removeItem(at: copied) }
+                    return
+                }
+                self.importingNiuVideoTest = false
+                guard let copied else {
+                    self.updateNiuTestButton()
+                    self.statusLabel.text = self.identity == nil ? CWL("需要导入 MFi 身份") : CWL("准备就绪")
+                    self.alert(CWL("无法读取相册视频"), failure?.localizedDescription ?? CWL("请换一个 MP4/MOV 视频再试。"))
+                    return
+                }
+                self.startNiuVideoTest(url: copied)
+            }
+        }
+    }
+
+    private func startNiuVideoTest(url: URL) {
+        guard !running, !waitingForNetwork, outputMode == .niu else {
+            try? FileManager.default.removeItem(at: url)
+            updateNiuTestButton()
+            return
+        }
+        guard let local = ReceiverConfiguration.wifiIPv4Address() else {
+            try? FileManager.default.removeItem(at: url)
+            updateNiuTestButton()
+            statusLabel.text = self.identity == nil ? CWL("需要导入 MFi 身份") : CWL("准备就绪")
+            alert(CWL("请先连接仪表 Wi-Fi"), CWL("未获得 Wi-Fi 地址，请加入「NIU Link+」仪表热点后再试。"))
+            return
+        }
+        let typed = (niuAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = typed.isEmpty ? (PxcConnection.gateway(for: local) ?? "192.168.1.1") : typed
+        if niuScreenMirrorActive {
+            stopNiuScreenMirror(reason: "小牛屏幕镜像：切换到相册视频测试，已停止")
+        }
+        if let old = niuVideoTestTempURL, old != url {
+            try? FileManager.default.removeItem(at: old)
+        }
+        niuVideoTestTempURL = url
+        let id = UUID()
+        niuVideoTestSessionID = id
+        let receiver = self.receiver
+        let settings = NiuVideoSettings.load()
+        let sourceToken = receiver.startNiuExternalSource(targetAddress: target, waitingMessage: "仪表已连接，等待相册视频…",
+            onState: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuVideoTestSessionID == id else { return }
+                    self.updateNiuStatus(message)
+                    self.statusLabel.text = message
+                }
+            },
+            onLog: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuVideoTestSessionID == id else { return }
+                    self.log(message)
+                }
+            })
+        lockUIForNiuExternalSession()
+        statusLabel.text = CWL("相册视频测试：正在连接小牛仪表…")
+        log(CWL("小牛相册视频测试：使用 {1} · {2} FPS · {3} kbps · 源 {4} FPS · 大帧保护 {5} · 仪表 {6}:11119", [
+            settings.resolution.title, String(settings.frameRate.rawValue), String(settings.bitrate / 1000),
+            String(settings.sourceFrameRate.rawValue),
+            settings.bigFrameGuardEnabled ? "\(settings.bigFrameTrigger.rawValue)→\(settings.bigFrameTarget.rawValue) KB" : CWL("关"),
+            target
+        ]))
+        niuAlbumVideoTest.start(url: url,
+            onFrame: { buffer in receiver.appendNiuExternalFrame(buffer, token: sourceToken) },
+            onLog: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuVideoTestSessionID == id else { return }
+                    self.log(message)
+                }
+            },
+            onFailure: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuVideoTestSessionID == id else { return }
+                    self.stopNiuVideoTest(reason: CWL("小牛相册视频测试失败：{1}", [message]))
+                    self.alert(CWL("相册视频测试失败"), message)
+                }
+            })
+    }
+
+    private func stopNiuVideoTest(reason: String) {
+        guard niuVideoTestActive else { return }
+        niuVideoTestSessionID = nil
+        niuAlbumVideoTest.stop()
+        receiver.stopNiuExternalSource()
+        if let temp = niuVideoTestTempURL {
+            niuVideoTestTempURL = nil
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+                try? FileManager.default.removeItem(at: temp)
+            }
+        }
+        log(reason)
+        updateNiuStatus(CWL("已停止相册视频测试。"))
+        statusLabel.text = CWL("已停止相册视频测试")
+        unlockUIAfterNiuExternalSession()
+        refreshNiuIdleStatus()
+    }
+
+    @objc private func niuScreenMirrorChanged() {
+        if niuScreenMirrorSwitch.isOn {
+            startNiuScreenMirror()
+        } else {
+            stopNiuScreenMirror(reason: "小牛屏幕镜像：已停止实验")
+        }
+    }
+
+    private func startNiuScreenMirror() {
+        guard !running, !waitingForNetwork else {
+            niuScreenMirrorSwitch.isOn = false
+            alert(CWL("请先停止 CarPlay"), CWL("屏幕镜像实验与 CarPlay 互斥，请先停止当前投屏。"))
+            return
+        }
+        guard outputMode == .niu else {
+            niuScreenMirrorSwitch.isOn = false
+            return
+        }
+        if niuVideoTestActive {
+            niuScreenMirrorSwitch.isOn = false
+            alert(CWL("请先停止相册视频测试"), CWL("相册视频测试与屏幕镜像实验不能同时运行。"))
+            return
+        }
+        guard RPScreenRecorder.shared().isAvailable else {
+            niuScreenMirrorSwitch.isOn = false
+            alert(CWL("无法开始屏幕镜像"), NiuScreenMirrorError.unavailable.localizedDescription)
+            return
+        }
+        guard let local = ReceiverConfiguration.wifiIPv4Address() else {
+            niuScreenMirrorSwitch.isOn = false
+            alert(CWL("请先连接仪表 Wi-Fi"), CWL("请让 iPhone 加入「NIU Link+」仪表热点并获取 IP 后再开启屏幕镜像实验。"))
+            return
+        }
+        let typed = (niuAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = typed.isEmpty ? (PxcConnection.gateway(for: local) ?? "192.168.1.1") : typed
+        let id = UUID()
+        niuScreenMirrorSessionID = id
+        let receiver = self.receiver
+        let settings = NiuVideoSettings.load()
+        let sourceToken = receiver.startNiuExternalSource(targetAddress: target, waitingMessage: "仪表已连接，等待手机屏幕镜像画面…",
+            onState: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuScreenMirrorSessionID == id else { return }
+                    self.updateNiuStatus(message)
+                    self.statusLabel.text = message
+                }
+            },
+            onLog: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuScreenMirrorSessionID == id else { return }
+                    self.log(message)
+                }
+            })
+        lockUIForNiuExternalSession()
+        statusLabel.text = CWL("小牛屏幕镜像实验：等待系统录屏授权…")
+        log(CWL("小牛屏幕镜像：启动 ReplayKit 本 App 前台实验 · {1} · {2} FPS · {3} kbps · 仪表 {4}:11119", [
+            settings.resolution.title, String(settings.frameRate.rawValue), String(settings.bitrate / 1000), target
+        ]))
+        niuScreenMirror.start(
+            onFrame: { buffer in receiver.appendNiuExternalFrame(buffer, token: sourceToken) },
+            onLog: { [weak self] message in
+                DispatchQueue.main.async {
+                    guard let self, self.niuScreenMirrorSessionID == id else { return }
+                    self.log(message)
+                }
+            },
+            completion: { [weak self] result in
+                guard let self, self.niuScreenMirrorSessionID == id else { return }
+                switch result {
+                case .success:
+                    self.statusLabel.text = CWL("小牛屏幕镜像实验运行中（仅 CarWithin 前台）")
+                    self.reloadVisibleSettings()
+                case .failure(let error):
+                    self.stopNiuScreenMirror(reason: CWL("小牛屏幕镜像启动失败：{1}", [error.localizedDescription]))
+                    self.alert(CWL("无法开始屏幕镜像"), error.localizedDescription)
+                }
+            })
+    }
+
+    private func stopNiuScreenMirror(reason: String) {
+        guard niuScreenMirrorActive else { return }
+        niuScreenMirrorSessionID = nil
+        niuScreenMirror.stop()
+        receiver.stopNiuExternalSource()
+        niuScreenMirrorSwitch.isOn = false
+        log(reason)
+        updateNiuStatus(CWL("已停止屏幕镜像实验。"))
+        if statusLabel.text?.contains("屏幕镜像") == true {
+            statusLabel.text = CWL("已停止屏幕镜像实验")
+        }
+        unlockUIAfterNiuExternalSession()
+        refreshNiuIdleStatus()
+        reloadVisibleSettings()
+    }
+
+    /// 外部视频/屏幕源运行时锁定 CarPlay 入口与输出设置；相册视频测试额外禁用设置按钮，
+    /// 屏幕镜像实验保留设置按钮以便回到设置页关闭开关。
+    private func lockUIForNiuExternalSession() {
+        view.endEditing(true)
+        modeControl.isEnabled = false
+        setEditing(false)
+        UIApplication.shared.isIdleTimerDisabled = true
+        navigationItem.rightBarButtonItem?.isEnabled = !niuVideoTestActive
+        updateNiuTestButton()
+    }
+
+    private func unlockUIAfterNiuExternalSession() {
+        if niuExternalSessionActive {
+            modeControl.isEnabled = false
+            setEditing(false)
+            UIApplication.shared.isIdleTimerDisabled = true
+            navigationItem.rightBarButtonItem?.isEnabled = !niuVideoTestActive
+        } else if !running, !waitingForNetwork {
+            modeControl.isEnabled = true
+            setEditing(true)
+            UIApplication.shared.isIdleTimerDisabled = false
+            navigationItem.rightBarButtonItem?.isEnabled = true
+        }
+        updateNiuTestButton()
+        refreshVideoOutputSummary()
+    }
+
+    private func niuScreenMirrorPage() -> SettingsPageController {
+        page(CWL("AirPlay 与屏幕投送")) { [unowned self] in
+            [
+                SettingsSection(CWL("AirPlay 投送：调研结论"), footer: CWL("结论：不能把 iPhone 屏幕通过系统 AirPlay 直接投到小牛 NX 风速 Pro 5 寸仪表。仪表不是 AirPlay 接收端，没有 AirPlay 发现/配对/HLS 能力；它只接受 TCP 11119 的自定义 H.264 分片流。现有 AirPlay 输出（输出设置里的 AirPlay 档）也只是把 CarPlay HLS 画面交给系统选择 AirPlay 接收器，不能指向小牛仪表。"), [
+                    .info(CWL("系统 AirPlay 直投仪表"), CWL("不可行（仪表非 AirPlay 接收端）")),
+                    .info(CWL("现有 AirPlay 输出"), CWL("只能发给 Apple TV 等标准 AirPlay 接收器")),
+                    .info(CWL("系统屏幕镜像限制"), CWL("iOS 只发现 AirPlay 接收设备，普通 App 无法把整机屏幕改写为自建协议"))
+                ]),
+                SettingsSection(CWL("最小实验原型：ReplayKit 本 App 前台采集"), footer: CWL("开启后系统会弹出屏幕录制授权。此原型用 RPScreenRecorder 只采集 CarWithin 自身当前前台画面，像素帧进入同一个 NiuOutput（沿用当前分辨率/帧率/码率/画质/分片/关键帧/大帧保护）。切到其他 App、锁屏或进入后台会停止；它不是系统级屏幕镜像。使用前请先停止 CarPlay 并加入 NIU Link+ 热点。"), [
+                    .control(CWL("屏幕镜像实验（仅 CarWithin 前台）"), icon: ("record.circle", .systemRed), niuScreenMirrorSwitch),
+                    .info(CWL("当前状态"), niuScreenMirrorActive ? CWL("运行中（仅 CarWithin 前台）") : CWL("已停止")),
+                    .note(niuMirrorStatus)
+                ]),
+                SettingsSection(CWL("系统全局屏幕镜像（本版未集成）"), footer: CWL("若需要镜像桌面或其他 App，iOS 公开路径只有 Broadcast Upload Extension（RPBroadcastSampleHandler）：必须新增独立 App Extension Target、使用 App Group 在扩展与主 App 间传帧/共享设置，并由用户从控制中心手动发起广播；扩展内也不能直接访问主 App 的 NiuOutput 实例。当前公开 MFi 签名未包含 App Group 权限，故仅保留前台原型并明确边界。"), [
+                    .info(CWL("本版已实现"), CWL("CarWithin 前台（ReplayKit）→ NiuOutput")),
+                    .info(CWL("系统级镜像"), CWL("未实现：需 Broadcast Upload Extension + App Group")),
+                    .info(CWL("音频"), CWL("不采集、不发送；仅视频画面"))
+                ])
+            ]
+        }
+    }
+
+    private func promptEmojiPetFill() {
+        guard !running, !importingNiuSticker, !generatingEmojiPets else { return }
+        let confirm = UIAlertController(
+            title: CWL("一键填充 Emoji 桌宠？"),
+            message: CWL("将生成 10 只桌宠，每只 6 个互不重复的随机 Apple 小黄豆 Emoji 状态素材（共 60 个），并覆盖当前全部桌宠素材和设置。默认大小 15%、初始速度 140 px/s、随机下一个、碰撞反应状态为状态 3；生成后仍可逐只调整。"),
+            preferredStyle: .alert
+        )
+        confirm.addAction(UIAlertAction(title: CWL("取消"), style: .cancel))
+        confirm.addAction(UIAlertAction(title: CWL("开始填充"), style: .default) { [weak self] _ in
+            self?.generateEmojiPets()
+        })
+        (settingsNavigation?.topViewController ?? self).present(confirm, animated: true)
+    }
+
+    /// 首次打开本修订包时自动激活一次「一键 Emoji 填充」的默认预设。
+    /// 生成在后台队列执行，不等待升级提示/定位权限等弹窗，不主动弹窗，也不抢系统权限弹窗。
+    /// 黑场方式保持不变（默认呼吸光影），不会自动切到「弹跳桌宠（自定义）」。
+    private func autoFillEmojiPetsIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.emojiPresetAutoFillKey),
+              !autoEmojiPresetStarted,
+              !running, !importingNiuSticker, !generatingEmojiPets else { return }
+        autoEmojiPresetStarted = true
+        log("小牛投屏：首次启动自动生成 Emoji 桌宠默认预设（10 只 × 6 状态）")
+        startEmojiPetGeneration(activateStyle: false, showsAlerts: false, autoPreset: true)
+    }
+
+    private func generateEmojiPets() {
+        startEmojiPetGeneration(activateStyle: true, showsAlerts: true, autoPreset: false)
+    }
+
+    private func startEmojiPetGeneration(activateStyle: Bool, showsAlerts: Bool, autoPreset: Bool) {
+        guard !running, !importingNiuSticker, !generatingEmojiPets else { return }
+        generatingEmojiPets = true
+        reloadVisibleSettings()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try NiuEmojiPetFactory.makePackage() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.generatingEmojiPets = false
+                switch result {
+                case .success(let package):
+                    do {
+                        try NiuDesktopPetStore.replaceAllPets(package.configs, assets: package.assets)
+                        // 自动预设保持黑场方式默认（呼吸光影）；手动一键填充仍沿用切换到弹跳桌宠。
+                        if activateStyle {
+                            var settings = NiuVideoSettings.load()
+                            settings.staticFlashStyle = .sticker
+                            settings.save()
+                        }
+                        if autoPreset {
+                            UserDefaults.standard.set(true, forKey: Self.emojiPresetAutoFillKey)
+                            self.log("小牛投屏：首次启动已自动生成 Emoji 桌宠默认预设（10 只 × 6 状态；大小 15%、速度 140 px/s、随机下一个、碰撞反应状态3；黑场方式保持呼吸光影）")
+                        } else {
+                            self.log("小牛投屏：一键 Emoji 桌宠已生成（10 只 × 6 状态，Apple Emoji 素材）")
+                        }
+                        self.reloadVisibleSettings()
+                        if showsAlerts {
+                            self.alert(CWL("Emoji 桌宠已生成"), CWL("已生成 10 只桌宠，每只 6 个随机 Apple 小黄豆 Emoji 状态素材，并已切换为「弹跳桌宠（自定义）」。默认大小 15%、初始速度 140 px/s、随机下一个、碰撞反应状态为状态 3；可在桌宠列表中逐只调整。重新启动 CarPlay 后生效。"))
+                        }
+                    } catch {
+                        self.reloadVisibleSettings()
+                        self.log("小牛投屏：Emoji 桌宠\(autoPreset ? "自动预设" : "")保存失败：\(error.localizedDescription)")
+                        if showsAlerts { self.alert(CWL("无法保存 Emoji 桌宠"), error.localizedDescription) }
+                    }
+                case .failure(let error):
+                    self.reloadVisibleSettings()
+                    self.log("小牛投屏：Emoji 桌宠\(autoPreset ? "自动预设" : "")生成失败：\(error.localizedDescription)")
+                    if showsAlerts { self.alert(CWL("无法生成 Emoji 桌宠"), error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private func resetNiuStickerImportContext() {
+        importingNiuSticker = false
+        niuStickerPickerIsMedia = false
+        niuStickerImportPetID = nil
+        niuStickerImportReplacingStateID = nil
+    }
+
+    private func pickNiuStickerMedia(petID: UUID, replacingStateID: UUID?) {
         guard !running, !importingNiuSticker else { return }
+        let flock = NiuDesktopPetStore.load()
+        guard let pet = flock.pets.first(where: { $0.id == petID }) else {
+            alert(CWL("找不到这只桌宠"), NiuDesktopPetError.petNotFound.localizedDescription)
+            return
+        }
+        if replacingStateID == nil, pet.states.count >= NiuDesktopPetStore.maximumStatesPerPet {
+            alert(CWL("状态素材已满"), NiuDesktopPetError.tooManyStates.localizedDescription)
+            return
+        }
+        niuStickerImportPetID = petID
+        niuStickerImportReplacingStateID = replacingStateID
         niuStickerPickerIsMedia = true
         var configuration = PHPickerConfiguration()
         configuration.filter = .any(of: [.images, .videos])
@@ -4853,8 +5759,19 @@ extension ReceiverViewController {
         (settingsNavigation ?? self).present(picker, animated: true)
     }
 
-    private func pickNiuStickerFile() {
+    private func pickNiuStickerFile(petID: UUID, replacingStateID: UUID?) {
         guard !running, !importingNiuSticker else { return }
+        let flock = NiuDesktopPetStore.load()
+        guard let pet = flock.pets.first(where: { $0.id == petID }) else {
+            alert(CWL("找不到这只桌宠"), NiuDesktopPetError.petNotFound.localizedDescription)
+            return
+        }
+        if replacingStateID == nil, pet.states.count >= NiuDesktopPetStore.maximumStatesPerPet {
+            alert(CWL("状态素材已满"), NiuDesktopPetError.tooManyStates.localizedDescription)
+            return
+        }
+        niuStickerImportPetID = petID
+        niuStickerImportReplacingStateID = replacingStateID
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image, .movie], asCopy: true)
         picker.allowsMultipleSelection = false
         picker.delegate = self
@@ -4863,44 +5780,52 @@ extension ReceiverViewController {
     }
 
     private func importNiuStickerImage(data: Data, name: String) {
+        guard importingNiuSticker else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result {
-                let sticker = try NiuStickerImporter.image(data: data, name: name)
-                try NiuStickerStore.save(sticker)
-                return sticker
-            }
+            let result = Result { try NiuStickerImporter.image(data: data, name: name) }
             DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
         }
     }
 
     private func importNiuStickerVideo(url: URL, name: String) {
+        guard importingNiuSticker else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result {
-                let sticker = try NiuStickerImporter.video(url: url, name: name)
-                try NiuStickerStore.save(sticker)
-                return sticker
-            }
+            let result = Result { try NiuStickerImporter.video(url: url, name: name) }
             DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
         }
     }
 
     private func finishNiuStickerImport(_ result: Result<NiuCustomSticker, Error>) {
         importingNiuSticker = false
+        let petID = niuStickerImportPetID
+        let replacing = niuStickerImportReplacingStateID
+        niuStickerImportPetID = nil
+        niuStickerImportReplacingStateID = nil
         (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
         switch result {
         case .success(let sticker):
-            var settings = NiuVideoSettings.load()
-            settings.staticFlashStyle = .sticker
-            settings.save()
-            log("小牛投屏：已导入弹跳图案（\(sticker.summary)）")
-            alert(CWL("弹跳图案已导入"), CWL("已生成 \(sticker.summary)，并已把「黑场方式」切换为「弹跳图案（自定义）」。可在本页继续调整图案大小/反弹速度，重新启动 CarPlay 后生效。"))
+            guard let petID else {
+                alert(CWL("无法保存状态素材"), NiuDesktopPetError.petNotFound.localizedDescription)
+                reloadVisibleSettings()
+                return
+            }
+            do {
+                try NiuDesktopPetStore.addState(petID: petID, asset: sticker, replacingStateID: replacing)
+                var settings = NiuVideoSettings.load()
+                settings.staticFlashStyle = .sticker
+                settings.save()
+                log(CWL("小牛投屏：已保存弹跳桌宠状态素材（\(sticker.summary)）"))
+            } catch {
+                alert(CWL("无法保存状态素材"), error.localizedDescription)
+            }
         case .failure(let error):
-            alert(CWL("无法导入图案"), error.localizedDescription)
+            alert(CWL("无法导入素材"), error.localizedDescription)
         }
         reloadVisibleSettings()
     }
 
     private func importNiuSticker(from provider: NSItemProvider) {
+        guard niuStickerImportPetID != nil else { return }
         importingNiuSticker = true
         reloadVisibleSettings()
         let movieType = provider.registeredTypeIdentifiers.first { identifier in
@@ -4926,11 +5851,7 @@ extension ReceiverViewController {
                     return
                 }
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let result = Result {
-                        let sticker = try NiuStickerImporter.video(url: temporary, name: name)
-                        try NiuStickerStore.save(sticker)
-                        return sticker
-                    }
+                    let result = Result { try NiuStickerImporter.video(url: temporary, name: name) }
                     try? FileManager.default.removeItem(at: temporary)
                     DispatchQueue.main.async { self?.finishNiuStickerImport(result) }
                 }
@@ -5196,7 +6117,7 @@ extension ReceiverViewController {
         headUnitOutput.leadingGroups = groups
         if let selected {
             headUnitOutput.selectedSegmentIndex = vehiclePresets.firstIndex(where: { $0.id == selected })
-                .map { HeadUnitOutput.menuOrder.count + $0 } ?? HeadUnitOutput.browser.menuIndex
+                .map { HeadUnitOutput.menuOrder.count + $0 } ?? HeadUnitOutput.niu.menuIndex
         }
     }
 
@@ -5442,7 +6363,7 @@ extension ReceiverViewController {
         case .niu:
             let niuSettings = NiuVideoSettings.load()
             return [
-                SettingsSection(outputMode.title, footer: CWL("iPhone 先加入「NIU Link+」仪表热点，再启动 CarPlay。仪表没有触屏，导航操作请在 iPhone 上完成。1.5.43 默认 800×480、60 FPS、6 Mbps、极清、源 60 FPS、关键帧 2 秒、逐片 1 ms + 自适应分片、静止呼吸光影 15 秒、自动刷新 3 秒、大变化后刷新，顶部默认避让 48 px（可在「CarPlay 显示区域」调整）。「始终使用位置信息」默认开启，首次启动会提示授权。主动延迟默认关闭（0.5 秒档），需要时手动开启。拖动地图出现彩色噪点时，优先试「自适应分片间隔」和「刷新画面」；单帧超过 32 KB 时日志会告警。「静止黑场间隔」在画面静止 N 秒后启动静止动态层：默认呼吸光影，用连续小变化刷新仪表；也可选黑场/暗场/水波（5–30 秒）。连续动画不会每隔几秒发大 IDR。开启「主动延迟」后仪表显示的是 N 秒前的画面，导航提示会同步滞后，输出帧率仍取上面「帧率」设置；主动延迟开启时静止黑场暂停。拖动地图后仍有彩色噪点时，先点「刷新仪表画面」；长期仍有则提高「码率/画质」，或把「CarPlay 源帧率」改成 60 FPS 让每帧运动量减半。开启「大变化后刷新画面」后，拖动或大幅重绘结束约 0.3 秒会自动重建一次编码器并补新 IDR。修改分辨率/帧率/画质/源帧率后需重新启动 CarPlay 生效。"), [
+                SettingsSection(outputMode.title, footer: CWL("iPhone 先加入「NIU Link+」仪表热点，再启动 CarPlay。仪表没有触屏，导航操作请在 iPhone 上完成。1.5.43 默认 800×480、60 FPS、6 Mbps、极清、源 60 FPS、关键帧 2 秒、逐片 1 ms + 自适应分片、静止呼吸光影 15 秒、自动刷新 3 秒、大变化后刷新，顶部默认避让 48 px（可在「CarPlay 显示区域」调整）。「始终使用位置信息」默认开启，首次启动会提示授权。主动延迟默认关闭（0.5 秒档），需要时手动开启。拖动地图出现彩色噪点时，优先试「自适应分片间隔」和「刷新画面」；单帧超过 32 KB 时日志会告警。「静止黑场间隔」在画面静止 N 秒后启动静止动态层：默认呼吸光影，用连续小变化刷新仪表；也可选黑场/暗场/水波（5–30 秒）。连续动画不会每隔几秒发大 IDR。开启「主动延迟」后仪表显示的是 N 秒前的画面，导航提示会同步滞后，输出帧率仍取上面「帧率」设置；主动延迟开启时静止黑场暂停。拖动地图后仍有彩色噪点时，先点「刷新仪表画面」；长期仍有则提高「码率/画质」，或把「CarPlay 源帧率」改成 60 FPS 让每帧运动量减半。开启「大变化后刷新画面」后，拖动或大幅重绘结束约 0.3 秒会自动重建一次编码器并补新 IDR。修改分辨率/帧率/画质/源帧率后需重新启动 CarPlay 生效。主日志保留最近 12 份（每份 512 KB，约 6 MB）。"), [
                     .field(CWL("仪表 IP 地址"), niuAddressField, placeholder: "192.168.1.1"),
                     .info(CWL("发送规格"), "\(niuSettings.resolution.title) · H.264 · \(niuSettings.frameRate.rawValue) FPS · \(niuSettings.bitrate / 1000) kbps · 源 \(niuSettings.sourceFrameRate.rawValue) FPS"),
                     .page(CWL("帧率"), detail: { "\(NiuVideoSettings.load().frameRate.rawValue) FPS" }) { [unowned self] in self.niuFrameRatePage() },
@@ -5465,7 +6386,10 @@ extension ReceiverViewController {
                     .page(CWL("自动刷新画面"), detail: { NiuVideoSettings.load().autoRefresh.title }) { [unowned self] in self.niuAutoRefreshPage() },
                     .page(CWL("静止黑场间隔"), detail: { NiuVideoSettings.load().staticFlash.title }) { [unowned self] in self.niuStaticFlashPage() },
                     .page(CWL("黑场方式"), detail: { NiuVideoSettings.load().staticFlashStyle.title }) { [unowned self] in self.niuStaticFlashStylePage() },
-                    .page(CWL("弹跳图案"), icon: ("figure.walk.motion", .systemPink), detail: { NiuStickerStore.summary }) { [unowned self] in self.niuStickerPage() },
+                    .page(CWL("弹跳桌宠"), icon: ("figure.walk.motion", .systemPink), detail: { NiuDesktopPetStore.summary }) { [unowned self] in self.niuDesktopPetsPage() },
+                    .page(CWL("AirPlay 与屏幕投送（实验/调研）"), icon: ("airplayvideo", .systemBlue), detail: {
+                        self.niuScreenMirrorActive ? CWL("屏幕镜像运行中") : CWL("不可直投 · 含前台原型")
+                    }) { [unowned self] in self.niuScreenMirrorPage() },
                     .page(CWL("大帧动态压缩"), icon: ("arrow.down.right.and.arrow.up.left", .systemGreen), detail: {
                         let current = NiuVideoSettings.load()
                         return current.bigFrameGuardEnabled
@@ -5982,7 +6906,7 @@ extension ReceiverViewController {
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
             var sections: [SettingsSection] = [
-                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
+                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。诊断文件保留最近 12 份主日志（每份 512 KB，约 6 MB），时间戳含月-日；导出会按时间顺序合并主日志。"), [.view(logView)]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
                     self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
                 }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue), detail: { LogExportDestination.folderName ?? CWL("每次选择") }) { [unowned self] in
@@ -6170,7 +7094,11 @@ extension ReceiverViewController: UIDocumentPickerDelegate {
         }
         if controller === niuStickerFilePicker {
             niuStickerFilePicker = nil
-            guard let url = urls.first, !running else { return }
+            guard let url = urls.first, !running, niuStickerImportPetID != nil else {
+                resetNiuStickerImportContext()
+                reloadVisibleSettings()
+                return
+            }
             importingNiuSticker = true
             reloadVisibleSettings()
             let name = url.lastPathComponent
@@ -6212,6 +7140,15 @@ extension ReceiverViewController: UIDocumentPickerDelegate {
     }
 }
 
+extension ReceiverViewController {
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard controller === niuStickerFilePicker else { return }
+        niuStickerFilePicker = nil
+        resetNiuStickerImportContext()
+        reloadVisibleSettings()
+    }
+}
+
 extension ReceiverViewController: UIAdaptivePresentationControllerDelegate {
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         if presentationController.presentedViewController === updateSheet {
@@ -6225,10 +7162,23 @@ extension ReceiverViewController: UIAdaptivePresentationControllerDelegate {
 
 extension ReceiverViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        if niuVideoTestPickerIsMedia {
+            niuVideoTestPickerIsMedia = false
+            guard let provider = results.first?.itemProvider else {
+                picker.dismiss(animated: true)
+                return
+            }
+            picker.dismiss(animated: true) { [weak self] in
+                self?.importNiuTestVideo(from: provider)
+            }
+            return
+        }
         if niuStickerPickerIsMedia {
             niuStickerPickerIsMedia = false
             guard let provider = results.first?.itemProvider else {
                 picker.dismiss(animated: true)
+                niuStickerImportPetID = nil
+                niuStickerImportReplacingStateID = nil
                 return
             }
             picker.dismiss(animated: true) { [weak self] in

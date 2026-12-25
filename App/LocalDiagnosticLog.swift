@@ -1,37 +1,30 @@
 import Foundation
 
 /// Bounded, on-device diagnostics. No network upload; exclude logs from backups.
+///
+/// 1.5.476 仅保留通用日志保留增强：12 份主日志轮转（current + previous + previous-2…11），
+/// 约 6 MB。
 enum LocalDiagnosticLog {
     private static let queue = DispatchQueue(label: "CarWithin.diagnostic-log", qos: .utility)
-    private static let maximumBytes = 512 * 1024
+    /// 每份主日志 512 KB；12 份约 6 MB。
+    private static let maximumLogBytes = 512 * 1024
+    private static let mainFileNames = ["current.log", "previous.log"] + (2..<12).map { "previous-\($0).log" }
+
     private static var directory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Diagnostics", isDirectory: true)
     }
+
+    /// 追加一行（调用方已带时间戳），与旧版行为兼容。
     static func append(_ line: String) {
         queue.async {
             do {
-                var folder = directory
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                var values = URLResourceValues(); values.isExcludedFromBackup = true
-                try folder.setResourceValues(values)
-                let file = folder.appendingPathComponent("current.log")
-                if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size >= maximumBytes {
-                    let previous = folder.appendingPathComponent("previous.log")
-                    try? FileManager.default.removeItem(at: previous)
-                    try FileManager.default.moveItem(at: file, to: previous)
-                }
-                // Defensive redaction for accidentally interpolated credentials in future logs.
-                let clean = line.replacingOccurrences(of: #"(?i)(password|pwd|privateKey|pairingKey)\s*[=:]\s*[^\s,}]+"#, with: "$1=<redacted>", options: .regularExpression)
-                let bytes = Data((clean.prefix(8192) + "\n").utf8)
-                if !FileManager.default.fileExists(atPath: file.path) {
-                    try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                } else {
-                    let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
-                    try handle.seekToEnd(); try handle.write(contentsOf: bytes)
-                }
+                let folder = try prepareDirectory()
+                let text = redacted(line).prefix(8192) + "\n"
+                try appendText(String(text), fileNames: mainFileNames, maximumBytes: maximumLogBytes, folder: folder)
             } catch { /* Diagnostics must not stop a projection session. */ }
         }
     }
+
     static func export(_ completion: @escaping (URL?) -> Void) {
         queue.async {
             let content = combined()
@@ -63,10 +56,59 @@ enum LocalDiagnosticLog {
         }
     }
 
+    /// 导出顺序：主日志由旧到新。
     private static func combined() -> Data {
-        ["previous.log", "current.log"]
-            .compactMap { try? Data(contentsOf: directory.appendingPathComponent($0)) }
-            .reduce(Data(), +)
+        var data = Data()
+        for name in mainFileNames.reversed() {
+            if let part = try? Data(contentsOf: directory.appendingPathComponent(name)) {
+                data.append(part)
+            }
+        }
+        return data
+    }
+
+    private static func prepareDirectory() throws -> URL {
+        var folder = directory
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues(); values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
+        return folder
+    }
+
+    private static func redacted(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(?i)(password|pwd|privateKey|pairingKey)\s*[=:]\s*[^\s,}]+"#,
+                                  with: "$1=<redacted>", options: .regularExpression)
+    }
+
+    /// 写满后把当前文件后移一位（current → previous → previous-2 …），删除最旧一份。
+    private static func appendText(_ text: String, fileNames: [String], maximumBytes: Int, folder: URL) throws {
+        guard !fileNames.isEmpty else { return }
+        let active = folder.appendingPathComponent(fileNames[0])
+        if let size = (try? active.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size >= maximumBytes {
+            let manager = FileManager.default
+            try? manager.removeItem(at: folder.appendingPathComponent(fileNames[fileNames.count - 1]))
+            if fileNames.count > 2 {
+                for index in stride(from: fileNames.count - 2, through: 1, by: -1) {
+                    let source = folder.appendingPathComponent(fileNames[index])
+                    let destination = folder.appendingPathComponent(fileNames[index + 1])
+                    guard manager.fileExists(atPath: source.path) else { continue }
+                    try? manager.removeItem(at: destination)
+                    try? manager.moveItem(at: source, to: destination)
+                }
+            }
+            if manager.fileExists(atPath: active.path) {
+                let previous = folder.appendingPathComponent(fileNames[1])
+                try? manager.removeItem(at: previous)
+                try? manager.moveItem(at: active, to: previous)
+            }
+        }
+        let bytes = Data(text.utf8)
+        if !FileManager.default.fileExists(atPath: active.path) {
+            try bytes.write(to: active, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } else {
+            let handle = try FileHandle(forWritingTo: active); defer { try? handle.close() }
+            try handle.seekToEnd(); try handle.write(contentsOf: bytes)
+        }
     }
 }
 
